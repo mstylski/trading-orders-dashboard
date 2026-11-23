@@ -96,6 +96,12 @@ export class OrdersStore {
   readonly quotes = this.quoteService.quotes;
   readonly connectionStatus = this.quoteService.status;
   readonly retryDelay = this.quoteService.retryDelay;
+  readonly ordersWithInvalidCloseQuote = computed(() => {
+    const pendingIds = new Set(this.pendingClosures().map(({ orderId }) => orderId));
+    return this.orders().filter(
+      ({ id, symbol }) => !pendingIds.has(id) && this.freshClosePrice(symbol) === null,
+    );
+  });
   readonly quoteFreshness = computed(() => {
     const quotes = this.quotes();
     const fresh = this.quoteService.fresh();
@@ -424,6 +430,13 @@ export class OrdersStore {
     return this.closing() ? 'saving' : 'refresh-failed';
   }
 
+  private freshClosePrice(symbol: string): number | null {
+    const bid = this.quotes().get(symbol)?.bid;
+    return bid !== undefined && Number.isFinite(bid) && bid > 0 && this.quoteService.isFresh(symbol)
+      ? bid
+      : null;
+  }
+
   private closeOrders(ids: readonly number[]): Observable<CloseOrdersResult> {
     if (this.closeBlocked()) return of({ ids: [], error: this.closeBlockedError() });
     if (this.status() !== 'ready' || !ids.length) return of({ ids: [], error: 'invalid-input' });
@@ -437,18 +450,11 @@ export class OrdersStore {
       }
       const order = this.orders().find((item) => item.id === orderId);
       if (!order) return of({ ids: [], error: 'unknown-order' });
-      const quote = this.quotes().get(order.symbol);
-      if (
-        !quote ||
-        !Number.isFinite(quote.bid) ||
-        quote.bid <= 0 ||
-        !this.quoteService.isFresh(order.symbol)
-      ) {
-        return of({ ids: [], error: 'stale-quote' });
-      }
+      const closePrice = this.freshClosePrice(order.symbol);
+      if (closePrice === null) return of({ ids: [], error: 'stale-quote' });
       const key = crypto.randomUUID();
       newKeys.add(key);
-      attempts.push({ orderId, key, closePrice: quote.bid });
+      attempts.push({ orderId, key, closePrice });
     }
     // Save every group member before any HTTP request can commit.
     this.newClosureKeys.set(newKeys);

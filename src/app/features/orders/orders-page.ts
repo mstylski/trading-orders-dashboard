@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   afterNextRender,
   Component,
+  DestroyRef,
   ElementRef,
   inject,
   linkedSignal,
@@ -24,6 +25,9 @@ import {
 } from './components/order-labels';
 import { DatePipe } from '@angular/common';
 
+type CloseTarget = number | string;
+const CLOSE_QUOTE_ERROR_TTL_MS = 10_000;
+
 @Component({
   selector: 'app-orders-page',
   providers: [OrdersStore, QuotesService, NotificationService],
@@ -37,6 +41,13 @@ export class OrdersPage implements OnInit {
   protected readonly formOpen = signal(false);
   protected readonly formError = signal<string | null>(null);
   protected readonly closeError = signal<string | null>(null);
+  protected readonly closeQuoteErrors = linkedSignal<readonly Order[], ReadonlySet<CloseTarget>>({
+    source: this.store.ordersWithInvalidCloseQuote,
+    computation: (orders, previous) => {
+      const invalidTargets = new Set(orders.flatMap(({ id, symbol }) => [id, symbol]));
+      return new Set([...(previous?.value ?? [])].filter((target) => invalidTargets.has(target)));
+    },
+  });
   protected readonly restoredOrder = signal<NewOrder | null>(null);
   protected readonly notifications = inject(NotificationService);
   protected readonly expanded = linkedSignal<readonly OrderGroup[], ReadonlySet<string>>({
@@ -49,8 +60,13 @@ export class OrdersPage implements OnInit {
   protected readonly priceReasonLabel = priceReasonLabel;
   protected readonly closeRefreshError = closeOrderErrorLabel['refresh-failed'];
   private readonly addButton = viewChild<ElementRef<HTMLButtonElement>>('addButton');
+  private readonly closeQuoteErrorTimers = new Map<CloseTarget, ReturnType<typeof setTimeout>>();
 
   constructor() {
+    inject(DestroyRef).onDestroy(() => {
+      for (const timer of this.closeQuoteErrorTimers.values()) clearTimeout(timer);
+      this.closeQuoteErrorTimers.clear();
+    });
     afterNextRender(() => {
       this.store.restorePendingClosures();
       const restored = this.store.restorePendingOrder();
@@ -112,11 +128,11 @@ export class OrdersPage implements OnInit {
 
   protected closeOrder(id: number): void {
     this.closeError.set(null);
-    this.store.closeOrder(id).subscribe((result) => this.handleClosed(result));
+    this.store.closeOrder(id).subscribe((result) => this.handleClosed(result, id));
   }
   protected closeGroup(symbol: string): void {
     this.closeError.set(null);
-    this.store.closeGroup(symbol).subscribe((result) => this.handleClosed(result));
+    this.store.closeGroup(symbol).subscribe((result) => this.handleClosed(result, symbol));
   }
 
   protected resolveClosure(id: number): void {
@@ -154,8 +170,35 @@ export class OrdersPage implements OnInit {
     this.addButton()?.nativeElement.focus();
   }
 
-  private handleClosed({ ids, error }: CloseOrdersResult): void {
+  private handleClosed({ ids, error }: CloseOrdersResult, target?: CloseTarget): void {
     if (ids.length) this.notifications.notify(`Zamknięto zlecenie nr ${ids.join(', ')}`);
-    if (error && error !== 'refresh-failed') this.closeError.set(closeOrderErrorLabel[error]);
+    if (error === 'stale-quote' && target !== undefined) {
+      const invalidIds =
+        typeof target === 'string'
+          ? this.store
+              .ordersWithInvalidCloseQuote()
+              .filter(({ symbol }) => symbol === target)
+              .map(({ id }) => id)
+          : [];
+      this.showCloseQuoteErrors([target, ...invalidIds]);
+    } else if (error && error !== 'refresh-failed') {
+      this.closeError.set(closeOrderErrorLabel[error]);
+    }
+  }
+
+  private showCloseQuoteErrors(targets: readonly CloseTarget[]): void {
+    this.closeQuoteErrors.update((errors) => new Set([...errors, ...targets]));
+    for (const target of targets) {
+      clearTimeout(this.closeQuoteErrorTimers.get(target));
+      this.closeQuoteErrorTimers.set(
+        target,
+        setTimeout(() => {
+          this.closeQuoteErrorTimers.delete(target);
+          this.closeQuoteErrors.update((errors) =>
+            errors.has(target) ? new Set([...errors].filter((key) => key !== target)) : errors,
+          );
+        }, CLOSE_QUOTE_ERROR_TTL_MS),
+      );
+    }
   }
 }

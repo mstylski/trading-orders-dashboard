@@ -14,6 +14,7 @@ describe('OrdersTable', () => {
         ['EURUSD', 'waiting'],
       ]),
     );
+    fixture.componentRef.setInput('closeQuoteErrors', new Set());
     fixture.componentRef.setInput('expanded', new Set());
     fixture.detectChanges();
     const element = fixture.nativeElement as HTMLElement;
@@ -39,6 +40,7 @@ describe('OrdersTable', () => {
     );
     fixture.componentRef.setInput('expanded', new Set(['BTCUSD']));
     fixture.componentRef.setInput('quoteFreshness', new Map([['BTCUSD', 'current']]));
+    fixture.componentRef.setInput('closeQuoteErrors', new Set());
     fixture.detectChanges();
     const element = fixture.nativeElement as HTMLElement;
     expect(element.querySelector('.date')?.textContent).toBe('20.06.2025 18:30:22');

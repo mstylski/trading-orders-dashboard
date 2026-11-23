@@ -17,10 +17,12 @@
       </tr>
     </thead>
     @for (group of groups(); track group.symbol) {
+      @let groupHasCloseQuoteError = closeQuoteErrors().has(group.symbol);
       <tbody class="group-body">
         <tr
           class="group-row"
           [class.stale]="quoteFreshness().get(group.symbol) === 'stale'"
+          [class.invalid-close-quote]="groupHasCloseQuoteError"
           (click)="toggle(group.symbol)"
         >
           <th class="table-cell group-symbol-cell" scope="row">
@@ -46,15 +48,19 @@
               <span>{{ group.symbol }}</span
               ><span class="count">{{ group.count }}</span>
             </button>
-            @switch (quoteFreshness().get(group.symbol)) {
-              @case ('current') {
-                <span class="quote-status current">Cena aktualna</span>
-              }
-              @case ('stale') {
-                <span class="quote-status stale-label">Cena nieaktualna</span>
-              }
-              @default {
-                <span class="quote-status waiting">Oczekiwanie na cenę</span>
+            @if (groupHasCloseQuoteError) {
+              <span class="close-quote-error">{{ closeQuoteError }}</span>
+            } @else {
+              @switch (quoteFreshness().get(group.symbol)) {
+                @case ('current') {
+                  <span class="quote-status current">Cena aktualna</span>
+                }
+                @case ('stale') {
+                  <span class="quote-status inactive">Cena nieaktualna</span>
+                }
+                @default {
+                  <span class="quote-status inactive">Oczekiwanie na cenę</span>
+                }
               }
             }
           </th>
@@ -79,8 +85,18 @@
         </tr>
         @if (expanded().has(group.symbol)) {
           @for (order of group.orders; track order.id) {
-            <tr class="order-row" [class.stale]="quoteFreshness().get(group.symbol) === 'stale'">
-              <td class="table-cell order-symbol">{{ order.symbol }}</td>
+            @let hasCloseQuoteError = closeQuoteErrors().has(order.id);
+            <tr
+              class="order-row"
+              [class.stale]="quoteFreshness().get(group.symbol) === 'stale'"
+              [class.invalid-close-quote]="hasCloseQuoteError"
+            >
+              <td class="table-cell order-symbol">
+                {{ order.symbol }}
+                @if (hasCloseQuoteError) {
+                  <span class="close-quote-error">{{ closeQuoteError }}</span>
+                }
+              </td>
               <th scope="row" class="table-cell order-id">{{ order.id }}</th>
               <td class="table-cell">
                 <span class="side" [class.sell]="order.side === 'SELL'">{{ order.side }}</span>

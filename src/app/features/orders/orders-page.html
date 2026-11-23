@@ -215,6 +215,7 @@
             <app-orders-table
               [groups]="store.groups()"
               [quoteFreshness]="store.quoteFreshness()"
+              [closeQuoteErrors]="closeQuoteErrors()"
               [expanded]="expanded()"
               [closing]="store.closeBlocked()"
               (toggleGroup)="toggleGroup($event)"

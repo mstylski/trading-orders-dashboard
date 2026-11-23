@@ -9,6 +9,7 @@ import { QUOTE_SOCKET_FACTORY } from './data/quote-socket';
 import { PENDING_CLOSURES_STORAGE_KEY, PENDING_ORDER_STORAGE_KEY } from './state/orders.store';
 import { Order } from './models/order.models';
 import { isOrder } from './data/order.guards';
+import { closeOrderErrorLabel } from './components/order-labels';
 
 describe('Dashboard integration', () => {
   let fixture: ComponentFixture<OrdersPage>;
@@ -40,7 +41,7 @@ describe('Dashboard integration', () => {
     sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
   });
 
-  async function load(): Promise<void> {
+  async function loadWithoutQuotes(): Promise<void> {
     http
       .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
       .flush({ data: backendOrders });
@@ -48,6 +49,10 @@ describe('Dashboard integration', () => {
     http.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`).flush(testData.contracts);
     await fixture.whenStable();
     socket.open();
+  }
+
+  async function load(): Promise<void> {
+    await loadWithoutQuotes();
     socket.quote();
     socket.quote('EURUSD', 1.1);
     await fixture.whenStable();
@@ -175,6 +180,124 @@ describe('Dashboard integration', () => {
     expect(element.querySelectorAll('.order-row')).toHaveLength(3);
     expect(element.querySelector('.order-row')).toBe(row);
     expect(socket.sent).toHaveLength(1);
+  });
+
+  function expectCloseQuoteErrors(...labels: string[]): void {
+    const markedRows = [...element.querySelectorAll('.invalid-close-quote')];
+    expect(
+      markedRows.map((row) => row.querySelector('.close-button')?.getAttribute('aria-label')),
+    ).toEqual(labels);
+    for (const row of markedRows) {
+      expect(row.querySelector('.close-quote-error')?.textContent?.trim()).toBe(
+        closeOrderErrorLabel['stale-quote'],
+      );
+    }
+    expect(element.querySelectorAll('.close-quote-error')).toHaveLength(labels.length);
+    expect(element.querySelector('[data-testid=close-error]')).toBeNull();
+  }
+
+  it('marks only attempted orders with invalid quotes until their prices recover', async () => {
+    await loadWithoutQuotes();
+    await click('[aria-label="Rozwiń grupę BTCUSD"]');
+    await click('[aria-label="Rozwiń grupę EURUSD"]');
+
+    expectCloseQuoteErrors();
+    expect(element.querySelectorAll('.orders-table .close-button:enabled')).toHaveLength(5);
+
+    socket.quote('BTCUSD', 0);
+    await fixture.whenStable();
+    expectCloseQuoteErrors();
+    await click('[aria-label="Zamknij zlecenie nr 10"]');
+    expectCloseQuoteErrors('Zamknij zlecenie nr 10');
+    await click('[aria-label="Zamknij zlecenie nr 11"]');
+    expectCloseQuoteErrors('Zamknij zlecenie nr 10', 'Zamknij zlecenie nr 11');
+
+    socket.quote('EURUSD', 1.1);
+    await fixture.whenStable();
+    expectCloseQuoteErrors('Zamknij zlecenie nr 10');
+
+    socket.quote('BTCUSD', 110);
+    await fixture.whenStable();
+    expectCloseQuoteErrors();
+
+    socket.fail();
+    await fixture.whenStable();
+    expectCloseQuoteErrors();
+    await click('[aria-label="Zamknij zlecenie nr 20"]');
+    expectCloseQuoteErrors('Zamknij zlecenie nr 20');
+  });
+
+  it('marks a rejected group close and only the members without a saved close', async () => {
+    await load();
+    fixture.destroy();
+    sessionStorage.setItem(
+      PENDING_CLOSURES_STORAGE_KEY,
+      JSON.stringify([
+        { orderId: 10, key: '28d0f7ed-7330-44c4-8b0e-83c29a43e3c2', closePrice: 110 },
+      ]),
+    );
+    socket = new FakeSocket();
+    fixture = TestBed.createComponent(OrdersPage);
+    element = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    await loadWithoutQuotes();
+    expectCloseQuoteErrors();
+    await click('[aria-label="Zamknij grupę BTCUSD"]');
+    expectCloseQuoteErrors('Zamknij grupę BTCUSD');
+    await click('[aria-label="Rozwiń grupę BTCUSD"]');
+    expectCloseQuoteErrors('Zamknij grupę BTCUSD', 'Zamknij zlecenie nr 20');
+
+    const saved = element.querySelector<HTMLButtonElement>('[aria-label="Zamknij zlecenie nr 10"]');
+    expect(saved?.disabled).toBe(false);
+    socket.quote('BTCUSD', 110);
+    await fixture.whenStable();
+    expectCloseQuoteErrors();
+  });
+
+  it('dismisses each close quote error ten seconds after the latest attempt for its row', async () => {
+    await loadWithoutQuotes();
+    await click('[aria-label="Rozwiń grupę BTCUSD"]');
+    await click('[aria-label="Rozwiń grupę EURUSD"]');
+
+    const groupLabel = 'Zamknij grupę BTCUSD';
+    const orderLabel = 'Zamknij zlecenie nr 10';
+    const otherOrderLabel = 'Zamknij zlecenie nr 11';
+    const groupErrors = [groupLabel, orderLabel, 'Zamknij zlecenie nr 20'];
+    const group = element.querySelector<HTMLButtonElement>(`[aria-label="${groupLabel}"]`)!;
+    const order = element.querySelector<HTMLButtonElement>(`[aria-label="${orderLabel}"]`)!;
+    const otherOrder = element.querySelector<HTMLButtonElement>(
+      `[aria-label="${otherOrderLabel}"]`,
+    )!;
+
+    vi.useFakeTimers();
+    try {
+      group.click();
+      otherOrder.click();
+      fixture.detectChanges();
+      expectCloseQuoteErrors(...groupErrors, otherOrderLabel);
+
+      vi.advanceTimersByTime(5_000);
+      group.click();
+      vi.advanceTimersByTime(2_000);
+      order.click();
+      vi.advanceTimersByTime(2_999);
+      fixture.detectChanges();
+      expectCloseQuoteErrors(...groupErrors, otherOrderLabel);
+
+      vi.advanceTimersByTime(1);
+      fixture.detectChanges();
+      expectCloseQuoteErrors(...groupErrors);
+
+      vi.advanceTimersByTime(5_000);
+      fixture.detectChanges();
+      expectCloseQuoteErrors(orderLabel);
+
+      vi.advanceTimersByTime(2_000);
+      fixture.detectChanges();
+      expectCloseQuoteErrors();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('closes a group and individual order with the exact notifications and empty state', async () => {
