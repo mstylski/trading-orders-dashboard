@@ -29,6 +29,61 @@
         <span class="add-button-icon" aria-hidden="true">+</span> Dodaj zlecenie
       </button>
     </div>
+    @if (store.closeRefreshRequired()) {
+      <section class="state-panel" aria-label="Odświeżenie zleceń">
+        <p class="field-error" role="alert">{{ closeRefreshError }}</p>
+        <button
+          class="button secondary"
+          type="button"
+          [disabled]="store.closing()"
+          (click)="retryCloseRefresh()"
+        >
+          Odśwież listę zleceń
+        </button>
+      </section>
+    }
+    @let recoverableClosures = store.recoverableClosures();
+    @if (recoverableClosures.length) {
+      <section
+        class="state-panel"
+        data-testid="pending-close"
+        aria-labelledby="pending-close-title"
+      >
+        <h2 id="pending-close-title" class="state-panel-title">Potwierdź zamknięcie zleceń</h2>
+        <p class="state-panel-description">
+          Zachowano cenę i klucz każdej próby. Sprawdzenie wyniku nie tworzy nowej operacji.
+        </p>
+        @for (pending of recoverableClosures; track pending.orderId) {
+          <div data-testid="pending-close-operation" [attr.data-order-id]="pending.orderId">
+            <p>Zlecenie nr {{ pending.orderId }} · cena {{ pending.closePrice }}</p>
+            <small>Klucz: {{ pending.key }}</small>
+            <div class="pending-close-actions">
+              <button
+                class="button secondary"
+                type="button"
+                data-testid="resolve-close"
+                [disabled]="store.closeBlocked()"
+                (click)="resolveClosure(pending.orderId)"
+              >
+                Sprawdź wynik zamknięcia
+              </button>
+              <button
+                class="button primary"
+                type="button"
+                data-testid="retry-close"
+                [disabled]="store.closeBlocked() || store.status() !== 'ready'"
+                (click)="closeOrder(pending.orderId)"
+              >
+                Ponów zamknięcie
+              </button>
+            </div>
+          </div>
+        }
+      </section>
+    }
+    @if (closeError()) {
+      <p class="field-error" role="alert" data-testid="close-error">{{ closeError() }}</p>
+    }
     @if (formOpen()) {
       @if (store.legacyPending(); as legacy) {
         <section
@@ -43,6 +98,8 @@
             Sprawdź jego wynik przed dodaniem kolejnego.
           </p>
           <dl>
+            <dt>Klucz operacji</dt>
+            <dd>{{ legacy.key }}</dd>
             <dt>Symbol</dt>
             <dd>{{ legacy.request.symbol }}</dd>
             <dt>Strona</dt>
@@ -159,6 +216,7 @@
               [groups]="store.groups()"
               [quoteFreshness]="store.quoteFreshness()"
               [expanded]="expanded()"
+              [closing]="store.closeBlocked()"
               (toggleGroup)="toggleGroup($event)"
               (closeOrder)="closeOrder($event)"
               (closeGroup)="closeGroup($event)"
@@ -184,8 +242,8 @@
       }
     }
     <footer class="page-footer">
-      <span class="demo-badge">DEMO</span> Nowe zlecenia są zapisywane na serwerze. Zamykanie
-      pozycji zmienia widok tylko w tej sesji.
+      <span class="demo-badge">DEMO</span> Utworzenie i zamknięcie zleceń są zapisywane na serwerze.
+      Ceny są snapshotem kwotowań w ramach symulacji.
     </footer>
   </main>
 </div>

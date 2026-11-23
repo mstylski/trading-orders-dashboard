@@ -12,7 +12,7 @@ import {
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { HttpErrorResponse } from '@angular/common/http';
 import { isPlatformBrowser } from '@angular/common';
-import { catchError, defer, finalize, map, Observable, of } from 'rxjs';
+import { catchError, defer, finalize, forkJoin, map, Observable, of, switchMap } from 'rxjs';
 import { ApiErrorCode } from '../../../../../api/contracts/api-error-code';
 import { OrdersApiService } from '../data/orders-api.service';
 import { InvalidPayloadError } from '../data/order.guards';
@@ -21,6 +21,8 @@ import { QuotesService } from '../data/quotes.service';
 import { applyQuotes, buildContractSizes, prepareOrderGroups } from '../domain/orders';
 import {
   AddOrderResult,
+  CloseOrderError,
+  CloseOrdersResult,
   ContractSizeBySymbol,
   CreateOrderRequest,
   LoadStatus,
@@ -32,6 +34,8 @@ import {
 import {
   LegacyPendingOrder,
   PendingOrder,
+  PendingClosure,
+  readPendingClosures,
   readLegacyPending,
   readPending,
   sameOrder,
@@ -39,6 +43,13 @@ import {
 } from './orders.store.helpers';
 
 export const PENDING_ORDER_STORAGE_KEY = 'trading-orders.pending-order.v1';
+export const PENDING_CLOSURES_STORAGE_KEY = 'trading-orders.pending-closures.v1';
+
+interface ClosureRefresh {
+  readonly confirmed: readonly { key: string; orderId: number }[];
+  readonly conflicts: readonly number[];
+  readonly error?: CloseOrderError;
+}
 
 @Injectable()
 export class OrdersStore {
@@ -50,6 +61,12 @@ export class OrdersStore {
   private readonly pendingState = signal<PendingOrder | null>(null);
   private readonly legacyPendingState = signal<LegacyPendingOrder | null>(null);
   private readonly orderState = signal<readonly Order[]>([]);
+  private readonly pendingClosureState = signal<readonly PendingClosure[]>([]);
+  private readonly newClosureKeys = signal<ReadonlySet<string>>(new Set());
+  private readonly closingState = signal(false);
+  private readonly failedClosureRefresh = signal<ClosureRefresh | null>(null);
+  private refreshVersion = 0;
+  private appliedRefreshVersion = 0;
   private readonly symbolState = signal<readonly string[]>([]);
   private readonly contractState = signal<ContractSizeBySymbol>(new Map());
   private readonly loadingState = signal<LoadStatus>('idle');
@@ -59,6 +76,15 @@ export class OrdersStore {
 
   // Read models for the page and its form.
   readonly orders = this.orderState.asReadonly();
+  readonly pendingClosures = this.pendingClosureState.asReadonly();
+  readonly recoverableClosures = computed(() => {
+    const newKeys = this.newClosureKeys();
+    const confirmedKeys = new Set(this.failedClosureRefresh()?.confirmed.map(({ key }) => key));
+    return this.pendingClosures().filter(({ key }) => !newKeys.has(key) && !confirmedKeys.has(key));
+  });
+  readonly closing = this.closingState.asReadonly();
+  readonly closeRefreshRequired = computed(() => this.failedClosureRefresh() !== null);
+  readonly closeBlocked = computed(() => this.closing() || this.closeRefreshRequired());
   readonly symbols = this.symbolState.asReadonly();
   readonly contractSizes = this.contractState.asReadonly();
   readonly status = this.loadingState.asReadonly();
@@ -144,6 +170,31 @@ export class OrdersStore {
     return request;
   }
 
+  restorePendingClosures(): void {
+    if (!this.browser) return;
+    try {
+      const stored = sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY);
+      if (!stored) return;
+      const pending = readPendingClosures(JSON.parse(stored));
+      if (pending) this.pendingClosureState.set(pending);
+      else sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    } catch {
+      // Keep the in-memory attempts if browser storage is unavailable.
+    }
+  }
+
+  private setPendingClosures(pending: readonly PendingClosure[]): void {
+    this.pendingClosureState.set(pending);
+    if (!this.browser) return;
+    try {
+      if (pending.length)
+        sessionStorage.setItem(PENDING_CLOSURES_STORAGE_KEY, JSON.stringify(pending));
+      else sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    } catch {
+      // In-memory retries keep the same identity even when storage is blocked.
+    }
+  }
+
   private setPendingOrder(pending: PendingOrder | null): void {
     this.pendingState.set(pending);
     if (!this.browser) return;
@@ -158,22 +209,44 @@ export class OrdersStore {
   // Load and validate the initial snapshot.
   load(): void {
     if (this.status() !== 'idle' && this.status() !== 'error') return;
+    const version = ++this.refreshVersion;
     this.loadingState.set('loading');
     this.errorState.set(null);
     this.api
       .load()
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
-        next: (data) => this.applyLoadedData(data),
+        next: (data) => this.applyLoadedData(data, version),
         error: (error: unknown) => this.handleLoadError(error),
       });
   }
 
-  private applyLoadedData({ orders, instruments, contracts }: OrdersData): void {
-    this.orderState.set(orders);
+  private applyLoadedData(data: OrdersData, version: number): void {
+    this.applyOrders(data.orders, version);
+    const { instruments, contracts } = data;
     this.symbolState.set(instruments.map((instrument) => instrument.symbol));
     this.contractState.set(buildContractSizes(instruments, contracts));
     this.loadingState.set('ready');
+  }
+
+  private applyOrders(orders: readonly Order[], version: number): void {
+    // A newer request supersedes this snapshot once its data has been applied.
+    if (version <= this.appliedRefreshVersion) return;
+    this.appliedRefreshVersion = version;
+    this.orderState.set(orders);
+  }
+
+  private refreshOrders(): Observable<boolean> {
+    return defer(() => {
+      const version = ++this.refreshVersion;
+      return this.api.loadOrders(true).pipe(
+        map((orders) => {
+          this.applyOrders(orders, version);
+          return true;
+        }),
+        catchError(() => of(false)),
+      );
+    });
   }
 
   private handleLoadError(error: unknown): void {
@@ -200,7 +273,7 @@ export class OrdersStore {
     this.selectedSymbolState.set(symbol && this.symbols().includes(symbol) ? symbol : null);
   }
 
-  // The server assigns IDs. Append only the confirmed response.
+  // The creation response confirms the operation; the list determines visibility.
   addOrder(input: NewOrder): Observable<AddOrderResult> {
     return defer(() => this.createOrder(input));
   }
@@ -212,8 +285,7 @@ export class OrdersStore {
       if (!pending) return of<AddOrderResult>({ error: 'invalid-input' });
       this.savingState.set(true);
       return this.api.resolveCreation(pending.key).pipe(
-        takeUntilDestroyed(this.destroyRef),
-        map((order): AddOrderResult => {
+        switchMap((order) => {
           if (
             !sameOrder(order, pending.request) ||
             order.openPrice !== pending.request.openPrice ||
@@ -221,12 +293,14 @@ export class OrdersStore {
           ) {
             throw new InvalidPayloadError('orders');
           }
-          this.orderState.update((orders) =>
-            orders.some((existing) => existing.id === order.id) ? orders : [...orders, order],
+          return this.refreshOrders().pipe(
+            map((applied): AddOrderResult => {
+              if (!applied) return { error: 'save-failed' };
+              this.legacyPendingState.set(null);
+              this.setPendingOrder(null);
+              return { order };
+            }),
           );
-          this.legacyPendingState.set(null);
-          this.setPendingOrder(null);
-          return { order };
         }),
         catchError((error: unknown) =>
           of<AddOrderResult>({
@@ -236,6 +310,7 @@ export class OrdersStore {
                 : 'save-failed',
           }),
         ),
+        takeUntilDestroyed(this.destroyRef),
         finalize(() => this.savingState.set(false)),
       );
     });
@@ -272,15 +347,19 @@ export class OrdersStore {
     }
     this.savingState.set(true);
     return this.api.create(pending.request, pending.key).pipe(
-      takeUntilDestroyed(this.destroyRef),
-      map((order): AddOrderResult => {
-        this.orderState.update((orders) =>
-          orders.some((existing) => existing.id === order.id) ? orders : [...orders, order],
-        );
-        this.setPendingOrder(null);
-        return { order };
-      }),
+      // Stored creation responses are historical. Only an authoritative read can
+      // decide whether this order is still open after a replay or another tab.
+      switchMap((order) =>
+        this.refreshOrders().pipe(
+          map((applied): AddOrderResult => {
+            if (!applied) return { error: 'save-failed' };
+            this.setPendingOrder(null);
+            return { order };
+          }),
+        ),
+      ),
       catchError((error: unknown) => this.handleCreateOrderError(error)),
+      takeUntilDestroyed(this.destroyRef),
       finalize(() => this.savingState.set(false)),
     );
   }
@@ -304,19 +383,161 @@ export class OrdersStore {
     });
   }
 
-  closeOrder(id: number): readonly number[] {
-    return this.removeOrders((order) => order.id === id);
+  closeOrder(id: number): Observable<CloseOrdersResult> {
+    return defer(() => this.closeOrders([id]));
   }
 
-  closeGroup(symbol: string): readonly number[] {
-    return this.removeOrders((order) => order.symbol === symbol);
+  closeGroup(symbol: string): Observable<CloseOrdersResult> {
+    return defer(() =>
+      this.closeOrders(
+        this.orders()
+          .filter((order) => order.symbol === symbol)
+          .map((order) => order.id),
+      ),
+    );
   }
 
-  private removeOrders(matches: (order: Order) => boolean): readonly number[] {
-    const removed = this.orders().filter(matches);
-    if (removed.length) {
-      this.orderState.update((orders) => orders.filter((order) => !matches(order)));
+  resolveClosure(id: number): Observable<CloseOrdersResult> {
+    return defer(() => {
+      if (this.closeBlocked()) return of({ ids: [], error: this.closeBlockedError() });
+      const pending = this.pendingClosures().find((item) => item.orderId === id);
+      return pending
+        ? this.performClosures([pending], true)
+        : of({ ids: [], error: 'invalid-input' as const });
+    });
+  }
+
+  retryCloseRefresh(): Observable<CloseOrdersResult> {
+    return defer(() => {
+      if (this.closing()) return of<CloseOrdersResult>({ ids: [], error: 'saving' });
+      const batch = this.failedClosureRefresh();
+      if (!batch) return of<CloseOrdersResult>({ ids: [] });
+      this.closingState.set(true);
+      return this.synchronizeClosures(batch).pipe(
+        takeUntilDestroyed(this.destroyRef),
+        finalize(() => this.closingState.set(false)),
+      );
+    });
+  }
+
+  private closeBlockedError(): CloseOrderError {
+    return this.closing() ? 'saving' : 'refresh-failed';
+  }
+
+  private closeOrders(ids: readonly number[]): Observable<CloseOrdersResult> {
+    if (this.closeBlocked()) return of({ ids: [], error: this.closeBlockedError() });
+    if (this.status() !== 'ready' || !ids.length) return of({ ids: [], error: 'invalid-input' });
+    const attempts: PendingClosure[] = [];
+    const newKeys = new Set<string>();
+    for (const orderId of ids) {
+      const existing = this.pendingClosures().find((item) => item.orderId === orderId);
+      if (existing) {
+        attempts.push(existing);
+        continue;
+      }
+      const order = this.orders().find((item) => item.id === orderId);
+      if (!order) return of({ ids: [], error: 'unknown-order' });
+      const quote = this.quotes().get(order.symbol);
+      if (
+        !quote ||
+        !Number.isFinite(quote.bid) ||
+        quote.bid <= 0 ||
+        !this.quoteService.isFresh(order.symbol)
+      ) {
+        return of({ ids: [], error: 'stale-quote' });
+      }
+      const key = crypto.randomUUID();
+      newKeys.add(key);
+      attempts.push({ orderId, key, closePrice: quote.bid });
     }
-    return removed.map((order) => order.id);
+    // Save every group member before any HTTP request can commit.
+    this.newClosureKeys.set(newKeys);
+    this.setPendingClosures([
+      ...this.pendingClosures().filter((item) => !ids.includes(item.orderId)),
+      ...attempts,
+    ]);
+    return this.performClosures(attempts, false);
+  }
+
+  private performClosures(
+    attempts: readonly PendingClosure[],
+    lookup: boolean,
+  ): Observable<CloseOrdersResult> {
+    this.closingState.set(true);
+    const requests = attempts.map((attempt) =>
+      (lookup
+        ? this.api.resolveClosure(attempt.orderId, attempt.key)
+        : this.api.close(attempt.orderId, attempt.closePrice, attempt.key)
+      ).pipe(
+        map((order) => {
+          if (order.closePrice !== attempt.closePrice) throw new InvalidPayloadError('orders');
+          return { key: attempt.key, orderId: attempt.orderId };
+        }),
+        catchError((error: unknown) => {
+          const known = error instanceof HttpErrorResponse;
+          const code =
+            known && error.status === 409 && isRecord(error.error) ? error.error['code'] : null;
+          // A missing lookup result can still be in flight. Preserve its key and
+          // snapshot; only an explicit retry may submit them again.
+          if (!lookup && known && [400, 404, 409].includes(error.status)) {
+            this.setPendingClosures(
+              this.pendingClosures().filter((item) => item.key !== attempt.key),
+            );
+          }
+          const reason: CloseOrderError =
+            known && error.status === 404
+              ? lookup
+                ? 'operation-not-found'
+                : 'unknown-order'
+              : known && error.status === 400
+                ? 'invalid-input'
+                : code === ApiErrorCode.OrderAlreadyClosed
+                  ? 'already-closed'
+                  : code === ApiErrorCode.IdempotencyKeyReused
+                    ? 'idempotency-conflict'
+                    : 'save-failed';
+          return of({ error: reason, orderId: attempt.orderId });
+        }),
+      ),
+    );
+    return forkJoin(requests).pipe(
+      switchMap((results) => {
+        const confirmed = results.filter((result) => 'key' in result);
+        const conflicts = results.flatMap((result) =>
+          'error' in result && result.error === 'already-closed' ? [result.orderId] : [],
+        );
+        const errors = results.flatMap((result) => ('error' in result ? [result.error] : []));
+        const error = errors.find((reason) => reason !== 'already-closed') ?? errors[0];
+        if (!confirmed.length && !conflicts.length) return of({ ids: [], error });
+        return this.synchronizeClosures({ confirmed, conflicts, error });
+      }),
+      takeUntilDestroyed(this.destroyRef),
+      finalize(() => {
+        this.newClosureKeys.set(new Set());
+        this.closingState.set(false);
+      }),
+    );
+  }
+
+  private synchronizeClosures(batch: ClosureRefresh): Observable<CloseOrdersResult> {
+    const confirmedIds = batch.confirmed.map(({ orderId }) => orderId);
+    const closedIds = new Set([...confirmedIds, ...batch.conflicts]);
+    return this.refreshOrders().pipe(
+      map((refreshed): CloseOrdersResult => {
+        // Use the rendered snapshot even when a newer refresh superseded this response.
+        if (!refreshed || this.orders().some(({ id }) => closedIds.has(id))) {
+          this.failedClosureRefresh.set(batch);
+          const error = batch.error === 'already-closed' ? undefined : batch.error;
+          return { ids: [], error: error ?? 'refresh-failed' };
+        }
+        const keys = new Set(batch.confirmed.map(({ key }) => key));
+        this.setPendingClosures(this.pendingClosures().filter(({ key }) => !keys.has(key)));
+        this.failedClosureRefresh.set(null);
+        return {
+          ids: confirmedIds,
+          ...(batch.error ? { error: batch.error } : {}),
+        };
+      }),
+    );
   }
 }

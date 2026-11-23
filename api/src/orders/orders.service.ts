@@ -3,11 +3,13 @@ import { createHash } from 'node:crypto';
 import { isUUID } from 'class-validator';
 import { Prisma } from '../../prisma/generated/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { CloseOrderDto } from './close-order.dto';
 import { CreateOrderDto } from './create-order.dto';
 import { invalidOrder } from './invalid-order';
+import { closureScope, orderAlreadyClosed, parseOrderId, replayClosure } from './order-closure';
 import { creationScope, replayCreation } from './order-creation';
-import { orderSelect, toOrder } from './order.mapper';
-import { CreationResult, Order } from './order.models';
+import { closedOrderSelect, orderSelect, toClosedOrder, toOrder } from './order.mapper';
+import { ClosedOrder, ClosureResult, CreationResult, Order } from './order.models';
 
 @Injectable()
 export class OrdersService {
@@ -81,7 +83,83 @@ export class OrdersService {
     }
   }
 
-  async list(status?: string): Promise<{ data: Order[] }> {
+  async findClosure(suppliedId: string, suppliedKey: string): Promise<ClosureResult> {
+    const orderId = parseOrderId(suppliedId);
+    if (!isUUID(suppliedKey)) throw new BadRequestException('Operation key must be a UUID');
+    const saved = await this.prisma.client.orderClosureOperation.findUnique({
+      where: { scope_key: { scope: closureScope, key: suppliedKey.toLowerCase() } },
+    });
+    if (!saved || saved.orderId !== orderId) {
+      throw new NotFoundException('Order closure operation not found');
+    }
+    return { ...replayClosure(saved, saved.requestHash), statusCode: 200 };
+  }
+
+  async close(
+    suppliedId: string,
+    input: CloseOrderDto,
+    suppliedKey: string | undefined,
+  ): Promise<ClosureResult> {
+    const orderId = parseOrderId(suppliedId);
+    if (typeof suppliedKey !== 'string' || !isUUID(suppliedKey)) {
+      throw new BadRequestException('Idempotency-Key must be a UUID');
+    }
+    const key = suppliedKey.toLowerCase();
+    const requestHash = createHash('sha256')
+      .update(JSON.stringify({ orderId: Number(orderId), closePrice: input.closePrice }))
+      .digest('hex');
+    const where = { scope_key: { scope: closureScope, key } };
+    // Replay wins over the current order state. A successful old response is
+    // historical and must remain identical after the order has become closed.
+    const existing = await this.prisma.client.orderClosureOperation.findUnique({ where });
+    if (existing) return replayClosure(existing, requestHash);
+
+    const write = { entity: 'operation' as 'operation' | 'closure' | 'result' };
+    try {
+      return await this.prisma.client.$transaction(async (tx) => {
+        await tx.orderClosureOperation.create({ data: { scope: closureScope, key, requestHash } });
+        const row = await tx.order.findUnique({ where: { id: orderId }, select: orderSelect });
+        if (!row) throw new NotFoundException('Order not found');
+        const subMillisecondTimes = await tx.$queryRaw<{ id: bigint }[]>`
+          SELECT id FROM public.orders WHERE id = ${orderId}
+          AND open_time <> date_trunc('milliseconds', open_time)
+        `;
+        if (subMillisecondTimes.length) invalidOrder();
+
+        // The PK on order_id is the concurrency guard. Two different operation
+        // keys may reach this insert together, but only one closure can commit.
+        write.entity = 'closure';
+        const closure = await tx.orderClosure.create({
+          data: {
+            orderId,
+            closePrice: new Prisma.Decimal(input.closePrice.toString()),
+            closeTime: new Date(),
+          },
+          select: { closePrice: true, closeTime: true },
+        });
+        write.entity = 'result';
+        const body = { data: { ...toClosedOrder({ ...row, closure }) } };
+        await tx.orderClosureOperation.update({
+          where,
+          data: { orderId, statusCode: 201, responseBody: body },
+        });
+        return { statusCode: 201, body };
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        // A key conflict and an order conflict have different meanings. Inspect
+        // the durable key first, outside the rolled-back transaction.
+        const saved = await this.prisma.client.orderClosureOperation.findUnique({ where });
+        if (saved) return replayClosure(saved, requestHash);
+        // Only a uniqueness error from the closure insert means another key
+        // closed this order. Do not relabel unrelated database errors.
+        if (write.entity === 'closure') orderAlreadyClosed();
+      }
+      throw error;
+    }
+  }
+
+  async list(status?: string): Promise<{ data: (Order | ClosedOrder)[] }> {
     if (status !== undefined && typeof status !== 'string') {
       throw new BadRequestException('status must be open or closed');
     }
@@ -93,30 +171,34 @@ export class OrdersService {
     ) {
       throw new BadRequestException('status must be open or closed');
     }
-    if (normalizedStatus === 'closed') return { data: [] };
+    const closed = normalizedStatus === 'closed';
 
     const orders = await this.prisma.client.$transaction(
       async (tx) => {
         // Prisma Date has millisecond precision; inspect the stored timestamp
         // before conversion. Both reads must see the same PostgreSQL snapshot.
         const subMillisecondTimes = await tx.$queryRaw<{ id: bigint }[]>`
-          SELECT id FROM public.orders
-          WHERE open_time <> date_trunc('milliseconds', open_time)
+          SELECT o.id FROM public.orders o
+          LEFT JOIN public.order_closures c ON c.order_id = o.id
+          WHERE ${closed ? Prisma.sql`c.order_id IS NOT NULL` : Prisma.sql`c.order_id IS NULL`}
+          AND (o.open_time <> date_trunc('milliseconds', o.open_time)
+               OR c.close_time <> date_trunc('milliseconds', c.close_time))
           LIMIT 1
         `;
         if (subMillisecondTimes.length) invalidOrder();
         return tx.order.findMany({
-          select: orderSelect,
-          // Preserve the snapshot's arbitrary group order. New rows follow it
-          // deterministically; displayOrder is internal and never enters JSON.
-          orderBy: [{ displayOrder: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }],
+          select: closedOrderSelect,
+          where: { closure: closed ? { isNot: null } : { is: null } },
+          // Show new rows first, newest ID first, then preserve the snapshot's
+          // original order. displayOrder is internal and never enters JSON.
+          orderBy: [{ displayOrder: { sort: 'asc', nulls: 'first' } }, { id: 'desc' }],
         });
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
     );
 
     return {
-      data: orders.map(toOrder),
+      data: orders.map((row) => (closed ? toClosedOrder(row) : toOrder(row))),
     };
   }
 }

@@ -204,6 +204,14 @@
   margin: 0 0 24px;
 }
 
+.pending-close-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 .spinner {
   display: inline-block;
   height: 24px;

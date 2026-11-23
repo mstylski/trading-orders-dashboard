@@ -14,6 +14,7 @@ export class OrdersTable {
   readonly groups = input.required<readonly OrderGroup[]>();
   readonly quoteFreshness = input.required<ReadonlyMap<string, 'waiting' | 'current' | 'stale'>>();
   readonly expanded = input.required<ReadonlySet<string>>();
+  readonly closing = input(false);
   readonly closeOrder = output<number>();
   readonly closeGroup = output<string>();
   readonly toggleGroup = output<string>();

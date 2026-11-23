@@ -13,11 +13,15 @@ import { OrdersStore } from './state/orders.store';
 import { QuotesService } from './data/quotes.service';
 import { OrdersTable } from './components/orders-table/orders-table';
 import { OrderForm } from './components/order-form/order-form';
-import { NewOrder, OrderGroup } from './models/order.models';
+import { CloseOrdersResult, NewOrder, Order, OrderGroup } from './models/order.models';
 import { ThemeSwitcher } from '../../shared/ui/theme-switcher/theme-switcher';
 import { Notifications } from '../../shared/ui/notifications/notifications';
 import { NotificationService } from '../../shared/notifications/notification.service';
-import { addOrderErrorLabel, priceReasonLabel } from './components/order-labels';
+import {
+  addOrderErrorLabel,
+  closeOrderErrorLabel,
+  priceReasonLabel,
+} from './components/order-labels';
 import { DatePipe } from '@angular/common';
 
 @Component({
@@ -32,6 +36,7 @@ export class OrdersPage implements OnInit {
   protected readonly store = inject(OrdersStore);
   protected readonly formOpen = signal(false);
   protected readonly formError = signal<string | null>(null);
+  protected readonly closeError = signal<string | null>(null);
   protected readonly restoredOrder = signal<NewOrder | null>(null);
   protected readonly notifications = inject(NotificationService);
   protected readonly expanded = linkedSignal<readonly OrderGroup[], ReadonlySet<string>>({
@@ -42,10 +47,12 @@ export class OrdersPage implements OnInit {
     },
   });
   protected readonly priceReasonLabel = priceReasonLabel;
+  protected readonly closeRefreshError = closeOrderErrorLabel['refresh-failed'];
   private readonly addButton = viewChild<ElementRef<HTMLButtonElement>>('addButton');
 
   constructor() {
     afterNextRender(() => {
+      this.store.restorePendingClosures();
       const restored = this.store.restorePendingOrder();
       if (restored) {
         this.restoredOrder.set(restored);
@@ -84,9 +91,7 @@ export class OrdersPage implements OnInit {
         this.formError.set(addOrderErrorLabel[result.error]);
         return;
       }
-      this.expanded.update((expanded) => new Set([...expanded, result.order.symbol]));
-      this.notifications.notify(`Dodano zlecenie nr ${result.order.id}`);
-      this.hideForm();
+      this.finishCreation(result.order, `Dodano zlecenie nr ${result.order.id}`);
     });
   }
 
@@ -101,17 +106,27 @@ export class OrdersPage implements OnInit {
         );
         return;
       }
-      this.expanded.update((expanded) => new Set([...expanded, result.order.symbol]));
-      this.notifications.notify(`Potwierdzono zlecenie nr ${result.order.id}`);
-      this.hideForm();
+      this.finishCreation(result.order, `Potwierdzono zlecenie nr ${result.order.id}`);
     });
   }
 
   protected closeOrder(id: number): void {
-    this.notifyClosed(this.store.closeOrder(id));
+    this.closeError.set(null);
+    this.store.closeOrder(id).subscribe((result) => this.handleClosed(result));
   }
   protected closeGroup(symbol: string): void {
-    this.notifyClosed(this.store.closeGroup(symbol));
+    this.closeError.set(null);
+    this.store.closeGroup(symbol).subscribe((result) => this.handleClosed(result));
+  }
+
+  protected resolveClosure(id: number): void {
+    this.closeError.set(null);
+    this.store.resolveClosure(id).subscribe((result) => this.handleClosed(result));
+  }
+
+  protected retryCloseRefresh(): void {
+    this.closeError.set(null);
+    this.store.retryCloseRefresh().subscribe((result) => this.handleClosed(result));
   }
 
   protected toggleGroup(symbol: string): void {
@@ -123,6 +138,14 @@ export class OrdersPage implements OnInit {
     });
   }
 
+  private finishCreation(order: Order, message: string): void {
+    if (this.store.orders().some(({ id }) => id === order.id)) {
+      this.expanded.update((expanded) => new Set([...expanded, order.symbol]));
+    }
+    this.notifications.notify(message);
+    this.hideForm();
+  }
+
   private hideForm(): void {
     this.restoredOrder.set(null);
     this.formOpen.set(false);
@@ -131,7 +154,8 @@ export class OrdersPage implements OnInit {
     this.addButton()?.nativeElement.focus();
   }
 
-  private notifyClosed(ids: readonly number[]): void {
+  private handleClosed({ ids, error }: CloseOrdersResult): void {
     if (ids.length) this.notifications.notify(`Zamknięto zlecenie nr ${ids.join(', ')}`);
+    if (error && error !== 'refresh-failed') this.closeError.set(closeOrderErrorLabel[error]);
   }
 }

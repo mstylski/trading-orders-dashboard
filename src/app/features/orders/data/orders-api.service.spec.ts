@@ -8,6 +8,8 @@ import { OrdersData } from '../models/order.models';
 
 describe('OrdersApiService', () => {
   const idempotencyKey = '28d0f7ed-7330-44c4-8b0e-83c29a43e3c2';
+  const openOrdersUrl = `${ordersDataConfig.apiBaseUrl}/orders?status=open`;
+  const closedOrdersUrl = `${ordersDataConfig.apiBaseUrl}/orders?status=closed`;
   let api: OrdersApiService;
   let http: HttpTestingController;
   beforeEach(() => {
@@ -28,17 +30,65 @@ describe('OrdersApiService', () => {
     instruments: unknown = testData.instruments,
     contracts: unknown = testData.contracts,
   ): void {
-    http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders`).flush(orders as object);
-    http.expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`).flush(instruments as object);
-    http.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`).flush(contracts as object);
+    const instrumentsRequest = http.expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`);
+    const contractsRequest = http.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`);
+    const ordersRequest = http.expectOne({ method: 'GET', url: openOrdersUrl });
+    expect(ordersRequest.request.transferCache).toBeUndefined();
+    ordersRequest.flush(orders as object);
+    http.expectNone(closedOrdersUrl);
+    if (!instrumentsRequest.cancelled) instrumentsRequest.flush(instruments as object);
+    if (!contractsRequest.cancelled) contractsRequest.flush(contracts as object);
   }
 
-  it('starts all three requests and unwraps the order data', () => {
+  it('loads open orders with Transfer Cache enabled for the initial dashboard', () => {
     let result: OrdersData | undefined;
     api.load().subscribe((value) => (result = value));
-    expect(http.match(() => false)).toEqual([]);
     flush();
     expect(result).toEqual(testData);
+  });
+
+  it('posts and resolves closures with distinct response status and without transfer caching the operation', () => {
+    const closed = { ...testData.orders[0], closePrice: 111, closeTime: 1750444333000 };
+    const next = vi.fn();
+    api.close(10, 111, idempotencyKey).subscribe(next);
+    const request = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`);
+    expect(request.request.body).toEqual({ closePrice: 111 });
+    expect(request.request.headers.get('Idempotency-Key')).toBe(idempotencyKey);
+    request.flush({ data: closed }, { status: 201, statusText: 'Created' });
+    api.resolveClosure(10, idempotencyKey).subscribe(next);
+    const lookup = http.expectOne(
+      `${ordersDataConfig.apiBaseUrl}/orders/10/close/operations/${idempotencyKey}`,
+    );
+    expect(lookup.request.transferCache).toBe(false);
+    lookup.flush({ data: closed });
+    expect(next).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { closePrice: 0, closeTime: 1750444333000 },
+    { closePrice: 111, closeTime: '2025-01-01' },
+    { closePrice: 112, closeTime: 1750444333000 },
+    { id: 20, closePrice: 111, closeTime: 1750444333000 },
+  ])('rejects an invalid closure or a mismatched snapshot: %j', (fields) => {
+    const error = vi.fn();
+    api.close(10, 111, idempotencyKey).subscribe({ error });
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`)
+      .flush(
+        { data: { ...testData.orders[0], ...fields } },
+        { status: 201, statusText: 'Created' },
+      );
+    expect(error).toHaveBeenCalledOnce();
+  });
+
+  it('refreshes open orders with one GET outside Transfer Cache', () => {
+    const next = vi.fn();
+    api.loadOrders(true).subscribe(next);
+    const openRequest = http.expectOne({ method: 'GET', url: openOrdersUrl });
+    expect(openRequest.request.transferCache).toBe(false);
+    openRequest.flush({ data: testData.orders });
+    http.expectNone(closedOrdersUrl);
+    expect(next).toHaveBeenCalledWith(testData.orders);
   });
 
   it('posts only the creation contract and unwraps a confirmed order', () => {
@@ -111,8 +161,9 @@ describe('OrdersApiService', () => {
     const requests = http.match(() => true);
     requests[0].flush('Unavailable', { status: 503, statusText: 'Unavailable' });
     expect(error).toHaveBeenCalledOnce();
-    expect(requests[1].cancelled).toBe(true);
-    expect(requests[2].cancelled).toBe(true);
+    expect(requests).toHaveLength(3);
+    expect(requests.slice(1).every((request) => request.cancelled)).toBe(true);
+    http.expectNone(closedOrdersUrl);
     const next = vi.fn();
     api.load().subscribe(next);
     flush();
@@ -125,11 +176,10 @@ describe('OrdersApiService', () => {
       const error = vi.fn();
       api.load().subscribe({ error });
       const requests = http.match(() => true);
-      requests[0].flush({ data: testData.orders });
+      expect(requests).toHaveLength(3);
       vi.advanceTimersByTime(5_000);
       expect(error).toHaveBeenCalledOnce();
-      expect(requests[1].cancelled).toBe(true);
-      expect(requests[2].cancelled).toBe(true);
+      expect(requests.every((request) => request.cancelled)).toBe(true);
     } finally {
       vi.useRealTimers();
     }

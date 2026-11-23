@@ -11,6 +11,11 @@ export interface Order {
   readonly swap: number;
 }
 
+export interface ClosedOrder extends Order {
+  readonly closePrice: number;
+  readonly closeTime: number;
+}
+
 export interface Instrument {
   readonly symbol: string;
   readonly contractType: number;
@@ -81,4 +86,18 @@ export interface CreateOrderRequest extends NewOrder {
 }
 
 export type AddOrderResult = { readonly order: Order } | { readonly error: AddOrderError };
+export type CloseOrderError =
+  | 'invalid-input'
+  | 'stale-quote'
+  | 'saving'
+  | 'unknown-order'
+  | 'already-closed'
+  | 'idempotency-conflict'
+  | 'operation-not-found'
+  | 'refresh-failed'
+  | 'save-failed';
+export interface CloseOrdersResult {
+  readonly ids: readonly number[];
+  readonly error?: CloseOrderError;
+}
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting';

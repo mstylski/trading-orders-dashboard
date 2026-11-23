@@ -1,6 +1,6 @@
 import { Prisma } from '../../prisma/generated/client';
 import { invalidOrder } from './invalid-order';
-import { Order } from './order.models';
+import { ClosedOrder, Order } from './order.models';
 
 function decimalNumber(value: Prisma.Decimal, positive: boolean): number {
   const number = value.toNumber();
@@ -22,6 +22,11 @@ export const orderSelect = {
   swap: true,
 } satisfies Prisma.OrderSelect;
 
+export const closedOrderSelect = {
+  ...orderSelect,
+  closure: { select: { closePrice: true, closeTime: true } },
+} satisfies Prisma.OrderSelect;
+
 export function toOrder(row: Prisma.OrderGetPayload<{ select: typeof orderSelect }>): Order {
   if (row.id <= 0n || row.id > BigInt(Number.MAX_SAFE_INTEGER)) invalidOrder();
   if (row.side !== 'BUY' && row.side !== 'SELL') invalidOrder();
@@ -35,5 +40,18 @@ export function toOrder(row: Prisma.OrderGetPayload<{ select: typeof orderSelect
     openPrice: decimalNumber(row.openPrice, true),
     openTime,
     swap: decimalNumber(row.swap, false),
+  };
+}
+
+export function toClosedOrder(
+  row: Prisma.OrderGetPayload<{ select: typeof closedOrderSelect }>,
+): ClosedOrder {
+  if (!row.closure) invalidOrder();
+  const closeTime = row.closure.closeTime.getTime();
+  if (!Number.isSafeInteger(closeTime)) invalidOrder();
+  return {
+    ...toOrder(row),
+    closePrice: decimalNumber(row.closure.closePrice, true),
+    closeTime,
   };
 }

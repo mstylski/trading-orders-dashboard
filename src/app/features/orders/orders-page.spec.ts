@@ -1,19 +1,25 @@
 import { ComponentFixture, DeferBlockState, TestBed } from '@angular/core/testing';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { ApiErrorCode } from '../../../../api/contracts/api-error-code';
 import { OrdersPage } from './orders-page';
 import { appConfig } from '../../app.config';
 import { ordersDataConfig } from './data/orders-data.config';
 import { FakeSocket, testData } from './testing/fixtures';
 import { QUOTE_SOCKET_FACTORY } from './data/quote-socket';
-import { PENDING_ORDER_STORAGE_KEY } from './state/orders.store';
+import { PENDING_CLOSURES_STORAGE_KEY, PENDING_ORDER_STORAGE_KEY } from './state/orders.store';
+import { Order } from './models/order.models';
+import { isOrder } from './data/order.guards';
 
 describe('Dashboard integration', () => {
   let fixture: ComponentFixture<OrdersPage>;
   let element: HTMLElement;
   let http: HttpTestingController;
   let socket: FakeSocket;
+  let backendOrders: readonly Order[];
   beforeEach(() => {
     sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+    sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    backendOrders = testData.orders;
     socket = new FakeSocket();
     TestBed.configureTestingModule({
       imports: [OrdersPage],
@@ -31,10 +37,13 @@ describe('Dashboard integration', () => {
   afterEach(() => {
     http.verify();
     sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+    sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
   });
 
   async function load(): Promise<void> {
-    http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders`).flush({ data: testData.orders });
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
+      .flush({ data: backendOrders });
     http.expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`).flush(testData.instruments);
     http.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`).flush(testData.contracts);
     await fixture.whenStable();
@@ -48,7 +57,39 @@ describe('Dashboard integration', () => {
     const button = element.querySelector<HTMLButtonElement>(selector);
     expect(button, selector).not.toBeNull();
     button!.click();
+    confirmClosures();
     await fixture.whenStable();
+  }
+
+  function refreshCreated(order: unknown): void {
+    if (!isOrder(order)) return;
+    backendOrders = [...backendOrders.filter((item) => item.id !== order.id), order];
+    flushSnapshot();
+  }
+
+  function flushSnapshot(): void {
+    http
+      .expectOne({ method: 'GET', url: `${ordersDataConfig.apiBaseUrl}/orders?status=open` })
+      .flush({ data: backendOrders });
+  }
+
+  function confirmClosures(): void {
+    const requests = http.match(
+      (request) => request.method === 'POST' && /\/orders\/\d+\/close$/.test(request.url),
+    );
+    if (!requests.length) return;
+    for (const request of requests) {
+      const id = Number(request.request.url.match(/\/orders\/(\d+)\/close$/)![1]);
+      const order = backendOrders.find((item) => item.id === id)!;
+      const closed = {
+        ...order,
+        closePrice: request.request.body.closePrice,
+        closeTime: 1750444333000,
+      };
+      backendOrders = backendOrders.filter((item) => item.id !== id);
+      request.flush({ data: closed }, { status: 201, statusText: 'Created' });
+    }
+    flushSnapshot();
   }
 
   async function fill(selector: string, value: string): Promise<void> {
@@ -68,7 +109,7 @@ describe('Dashboard integration', () => {
     await fixture.whenStable();
   }
 
-  it('preserves an older operation through closing and recreation, then confirms its original result', async () => {
+  it('restores an older operation and confirms its original result when the position is already closed', async () => {
     await load();
     fixture.destroy();
     const key = '28d0f7ed-7330-44c4-8b0e-83c29a43e3c2';
@@ -105,10 +146,14 @@ describe('Dashboard integration', () => {
       url: `${ordersDataConfig.apiBaseUrl}/orders/operations/${key}`,
     });
     lookup.flush({ data: { ...request, id: 91, swap: 0 } }, { status: 201, statusText: 'Created' });
+    flushSnapshot();
     await fixture.whenStable();
     expect(element.querySelector('[data-testid=legacy-pending]')).toBeNull();
     expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
-    expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('4');
+    expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('3');
+    expect([...element.querySelectorAll('.order-id')].map((row) => row.textContent)).not.toContain(
+      '91',
+    );
     expect(element.querySelector('.notification p')?.textContent).toBe(
       'Potwierdzono zlecenie nr 91',
     );
@@ -134,16 +179,116 @@ describe('Dashboard integration', () => {
 
   it('closes a group and individual order with the exact notifications and empty state', async () => {
     await load();
-    await click('[aria-label="Zamknij grupę BTCUSD"]');
+    expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('3');
+    element.querySelector<HTMLButtonElement>('[aria-label="Zamknij grupę BTCUSD"]')!.click();
+    fixture.detectChanges();
+    expect(element.querySelector('[data-testid=pending-close]')).toBeNull();
+    confirmClosures();
+    await fixture.whenStable();
+    expect(element.querySelector('[data-testid=pending-close]')).toBeNull();
+    expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('1');
     expect(element.querySelector('.notification p')?.textContent).toBe(
       'Zamknięto zlecenie nr 10, 20',
     );
     await click('[aria-label="Rozwiń grupę EURUSD"]');
     await click('[aria-label="Zamknij zlecenie nr 11"]');
+    expect(element.querySelectorAll('.order-row')).toHaveLength(0);
+    expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('0');
     expect(element.textContent).toContain('Zamknięto zlecenie nr 11');
     expect(element.textContent).toContain('Brak otwartych zleceń');
     await click('[aria-label="Zamknij powiadomienie"]');
     expect(element.querySelectorAll('.notification')).toHaveLength(1);
+  });
+
+  it('restores access to an uncertain close after reloading without its row', async () => {
+    await load();
+    await click('[aria-label="Rozwiń grupę EURUSD"]');
+    element.querySelector<HTMLButtonElement>('[aria-label="Zamknij zlecenie nr 11"]')!.click();
+    fixture.detectChanges();
+    expect(element.querySelector('[data-testid=pending-close]')).toBeNull();
+
+    const request = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/11/close`);
+    const key = request.request.headers.get('Idempotency-Key');
+    const { closePrice } = request.request.body;
+    request.error(new ProgressEvent('timeout'));
+    await fixture.whenStable();
+    expect(
+      element.querySelector('[data-testid=pending-close-operation]')?.getAttribute('data-order-id'),
+    ).toBe('11');
+
+    fixture.destroy();
+    backendOrders = backendOrders.filter(({ id }) => id !== 11);
+    socket = new FakeSocket();
+    fixture = TestBed.createComponent(OrdersPage);
+    element = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    await load();
+    const pending = element.querySelector('[data-testid=pending-close-operation]');
+    expect(pending?.textContent).toContain(key!);
+    expect(pending?.textContent).toContain(`cena ${closePrice}`);
+    expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('2');
+    expect(element.querySelector('.notification')).toBeNull();
+
+    await click('[data-testid=resolve-close]');
+    const lookup = http.expectOne({
+      method: 'GET',
+      url: `${ordersDataConfig.apiBaseUrl}/orders/11/close/operations/${key}`,
+    });
+    lookup.flush({}, { status: 404, statusText: 'Not Found' });
+    await fixture.whenStable();
+    expect(element.querySelector('[data-testid=close-error]')?.textContent).toContain(
+      'Zachowano klucz i cenę',
+    );
+    expect(JSON.parse(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)!)).toEqual([
+      { orderId: 11, key, closePrice },
+    ]);
+
+    element.querySelector<HTMLButtonElement>('[data-testid=retry-close]')!.click();
+    const retry = http.expectOne({
+      method: 'POST',
+      url: `${ordersDataConfig.apiBaseUrl}/orders/11/close`,
+    });
+    expect(retry.request.headers.get('Idempotency-Key')).toBe(key);
+    expect(retry.request.body).toEqual({ closePrice });
+    retry.flush({ code: ApiErrorCode.OrderAlreadyClosed }, { status: 409, statusText: 'Conflict' });
+    flushSnapshot();
+    await fixture.whenStable();
+    expect(element.querySelector('[data-testid=pending-close]')).toBeNull();
+    expect(element.querySelector('.notification')).toBeNull();
+  });
+
+  it('offers a GET-only list refresh after a conflict followed by a failed read', async () => {
+    await load();
+    await click('[aria-label="Rozwiń grupę EURUSD"]');
+    const closeSelector = '[aria-label="Zamknij zlecenie nr 11"]';
+    element.querySelector<HTMLButtonElement>(closeSelector)!.click();
+    http
+      .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders/11/close` })
+      .flush({ code: ApiErrorCode.OrderAlreadyClosed }, { status: 409, statusText: 'Conflict' });
+    http
+      .expectOne({ method: 'GET', url: `${ordersDataConfig.apiBaseUrl}/orders?status=open` })
+      .flush({}, { status: 503, statusText: 'Unavailable' });
+    await fixture.whenStable();
+
+    expect(element.textContent).toContain(
+      'Zlecenie jest już zamknięte. Nie udało się odświeżyć listy.',
+    );
+    expect(element.querySelector('[data-testid=pending-close]')).toBeNull();
+    expect(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)).toBeNull();
+    expect(element.querySelector<HTMLButtonElement>(closeSelector)?.disabled).toBe(true);
+
+    backendOrders = backendOrders.filter(({ id }) => id !== 11);
+    const retry = element.querySelector<HTMLButtonElement>(
+      '[aria-label="Odświeżenie zleceń"] button',
+    )!;
+    expect(retry.textContent).toContain('Odśwież listę zleceń');
+    retry.click();
+    http.expectNone((request) => request.method !== 'GET');
+    flushSnapshot();
+    await fixture.whenStable();
+    expect(element.querySelector(closeSelector)).toBeNull();
+    expect(element.querySelector('[aria-label="Odświeżenie zleceń"]')).toBeNull();
+    expect(element.querySelector('.notification')).toBeNull();
   });
 
   it('dismisses each notification four seconds after it appears', async () => {
@@ -151,11 +296,13 @@ describe('Dashboard integration', () => {
     vi.useFakeTimers();
     try {
       element.querySelector<HTMLButtonElement>('[aria-label="Zamknij grupę BTCUSD"]')!.click();
+      confirmClosures();
       fixture.detectChanges();
       expect(element.querySelectorAll('.notification')).toHaveLength(1);
 
       vi.advanceTimersByTime(2_000);
       element.querySelector<HTMLButtonElement>('[aria-label="Zamknij grupę EURUSD"]')!.click();
+      confirmClosures();
       fixture.detectChanges();
       expect(element.querySelectorAll('.notification')).toHaveLength(2);
 
@@ -183,14 +330,17 @@ describe('Dashboard integration', () => {
     vi.useFakeTimers();
     try {
       element.querySelector<HTMLButtonElement>('[aria-label="Zamknij grupę BTCUSD"]')!.click();
+      confirmClosures();
       fixture.detectChanges();
       expect(vi.getTimerCount()).toBe(1);
 
       element.querySelector<HTMLButtonElement>('[aria-label="Zamknij powiadomienie"]')!.click();
+      confirmClosures();
       fixture.detectChanges();
       expect(vi.getTimerCount()).toBe(0);
 
       element.querySelector<HTMLButtonElement>('[aria-label="Zamknij grupę EURUSD"]')!.click();
+      confirmClosures();
       fixture.detectChanges();
       expect(vi.getTimerCount()).toBe(1);
       fixture.destroy();
@@ -213,6 +363,7 @@ describe('Dashboard integration', () => {
     await fixture.whenStable();
     expect(element.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).toBe(false);
     element.querySelector<HTMLButtonElement>('button[type=submit]')!.click();
+    confirmClosures();
     fixture.detectChanges();
     expect(element.querySelector('app-order-form')).not.toBeNull();
     expect(element.querySelectorAll('.order-row')).toHaveLength(0);
@@ -244,6 +395,19 @@ describe('Dashboard integration', () => {
       },
       { status: 201, statusText: 'Created' },
     );
+    refreshCreated(
+      {
+        data: {
+          symbol: 'BTCUSD',
+          side: 'BUY',
+          size: 0.05,
+          openPrice: 115,
+          id: 21,
+          openTime: 1750444222000,
+          swap: 0,
+        },
+      }.data,
+    );
     await fixture.whenStable();
     expect(element.querySelector('app-order-form')).toBeNull();
     expect(element.querySelector('.group-toggle')?.getAttribute('aria-expanded')).toBe('true');
@@ -259,6 +423,7 @@ describe('Dashboard integration', () => {
     await fill('#order-symbol', 'BTCUSD');
     await fill('#order-size', '0.05');
     element.querySelector<HTMLButtonElement>('button[type=submit]')!.click();
+    confirmClosures();
     fixture.detectChanges();
     http
       .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
@@ -281,6 +446,7 @@ describe('Dashboard integration', () => {
       await fill('#order-symbol', 'BTCUSD');
       await fill('#order-size', '0.05');
       element.querySelector<HTMLButtonElement>('button[type=submit]')!.click();
+      confirmClosures();
       fixture.detectChanges();
       const request = http.expectOne({
         method: 'POST',
@@ -313,6 +479,7 @@ describe('Dashboard integration', () => {
         { data: { ...originalBody, id: 91, openTime: 1750444222000, swap: 0 } },
         { status: 201, statusText: 'Created' },
       );
+      refreshCreated({ data: { ...originalBody, id: 91, openTime: 1750444222000, swap: 0 } }.data);
       await fixture.whenStable();
       expect(element.querySelectorAll('.order-id')).toHaveLength(3);
       expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('4');
@@ -365,6 +532,7 @@ describe('Dashboard integration', () => {
         { data: { ...request, id: 91, openTime: 1750444222000, swap: 0 } },
         { status: 201, statusText: 'Created' },
       );
+      refreshCreated({ data: { ...request, id: 91, openTime: 1750444222000, swap: 0 } }.data);
       await fixture.whenStable();
       expect(element.querySelector('app-order-form')).toBeNull();
     },

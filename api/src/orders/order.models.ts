@@ -12,3 +12,13 @@ export interface CreationResult {
   statusCode: number;
   body: { data: Order };
 }
+
+export interface ClosedOrder extends Order {
+  readonly closePrice: number;
+  readonly closeTime: number;
+}
+
+export interface ClosureResult {
+  statusCode: number;
+  body: { data: ClosedOrder };
+}

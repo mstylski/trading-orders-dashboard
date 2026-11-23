@@ -121,8 +121,8 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
         `;
         assert.equal(precision.milliseconds, true);
         assert.equal(stored.swap.toString(), '0');
-        assert.deepEqual(await get('/orders'), { data: [...orders.data, saved] });
-        assert.deepEqual(await get('/orders?status=open'), { data: [...orders.data, saved] });
+        assert.deepEqual(await get('/orders'), { data: [saved, ...orders.data] });
+        assert.deepEqual(await get('/orders?status=open'), { data: [saved, ...orders.data] });
       } finally {
         try {
           if (instrumentCreated) {
@@ -311,6 +311,24 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       const second = await post(input);
       assert.notEqual(first.data.id, second.data.id);
       assert.equal(await prisma.order.count({ where: { symbol: input.symbol } }), 2);
+    });
+  });
+
+  it('lists newly created orders first, newest first, preserving the snapshot order and replay position', async () => {
+    await withCreationInstrument(async (prisma, input) => {
+      const firstKey = randomUUID();
+      const first = await post(input, 201, firstKey);
+      const second = await post(input);
+      const third = await post(input);
+      assert(first.data.id < second.data.id && second.data.id < third.data.id);
+      const expected = { data: [third.data, second.data, first.data, ...orders.data] };
+      assert.deepEqual(await get('/orders'), expected);
+      assert.deepEqual(await get('/orders?status=open'), expected);
+
+      // Repeating an older successful operation must retain its list position.
+      assert.deepEqual(await post(input, 201, firstKey), first);
+      assert.deepEqual(await get('/orders?status=open'), expected);
+      assert.equal(await prisma.order.count({ where: { symbol: input.symbol } }), 3);
     });
   });
 
@@ -515,9 +533,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       for (const query of ['', '?status=open', '?status=OPEN']) {
         const body = await get(`/orders${query}`);
         assert.equal(body.data.length, 214);
-        // Unranked database rows follow the original complete snapshot. The
+        // Unranked database rows precede the original complete snapshot. The
         // internal ordering column and status must never leak into the JSON.
-        assert.deepEqual(body, { data: [...orders.data, expected] });
+        assert.deepEqual(body, { data: [expected, ...orders.data] });
       }
       assert.deepEqual(await get('/orders?status=closed'), { data: [] });
       assert.deepEqual(await get('/instruments'), instruments);
@@ -525,7 +543,7 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
 
       await prisma.$executeRaw`UPDATE orders SET swap = 0 WHERE id = ${row.id}`;
       assert.deepEqual(await get('/orders'), {
-        data: [...orders.data, { ...expected, swap: 0 }],
+        data: [{ ...expected, swap: 0 }, ...orders.data],
       });
     });
   });

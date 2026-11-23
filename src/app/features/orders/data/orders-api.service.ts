@@ -1,10 +1,11 @@
 import { HttpClient } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
 import { forkJoin, map, Observable, timeout } from 'rxjs';
-import { CreateOrderRequest, Order, OrdersData } from '../models/order.models';
+import { ClosedOrder, CreateOrderRequest, Order, OrdersData } from '../models/order.models';
 import {
   InvalidPayloadError,
   isContract,
+  isClosedOrder,
   isInstrument,
   isOrder,
   validateList,
@@ -16,6 +17,71 @@ import { ORDERS_DATA_CONFIG } from './orders-data.config';
 export class OrdersApiService {
   private readonly http = inject(HttpClient);
   private readonly baseUrl = inject(ORDERS_DATA_CONFIG).apiBaseUrl.replace(/\/$/, '');
+
+  close(orderId: number, closePrice: number, key: string): Observable<ClosedOrder> {
+    return this.http
+      .post<unknown>(
+        `${this.baseUrl}/orders/${orderId}/close`,
+        { closePrice },
+        {
+          observe: 'response',
+          timeout: 5_000,
+          headers: { 'Idempotency-Key': key },
+        },
+      )
+      .pipe(
+        map((response) => {
+          const order: unknown = isRecord(response.body) ? response.body['data'] : undefined;
+          if (
+            response.status !== 201 ||
+            !isClosedOrder(order) ||
+            order.id !== orderId ||
+            order.closePrice !== closePrice
+          ) {
+            throw new InvalidPayloadError('orders');
+          }
+          return order;
+        }),
+      );
+  }
+
+  resolveClosure(orderId: number, key: string): Observable<ClosedOrder> {
+    return this.http
+      .get<unknown>(
+        `${this.baseUrl}/orders/${orderId}/close/operations/${encodeURIComponent(key)}`,
+        {
+          observe: 'response',
+          timeout: 5_000,
+          transferCache: false,
+        },
+      )
+      .pipe(
+        map((response) => {
+          const order: unknown = isRecord(response.body) ? response.body['data'] : undefined;
+          if (response.status !== 200 || !isClosedOrder(order) || order.id !== orderId)
+            throw new InvalidPayloadError('orders');
+          return order;
+        }),
+      );
+  }
+
+  loadOrders(fresh = false): Observable<Order[]> {
+    return this.http
+      .get<unknown>(`${this.baseUrl}/orders?status=open`, {
+        timeout: 5_000,
+        transferCache: fresh ? false : undefined,
+      })
+      .pipe(
+        map((response) =>
+          validateList(
+            isRecord(response) ? response['data'] : undefined,
+            isOrder,
+            (order) => order.id,
+            'orders',
+          ),
+        ),
+      );
+  }
 
   resolveCreation(key: string): Observable<Order> {
     return this.http
@@ -52,18 +118,13 @@ export class OrdersApiService {
   load(): Observable<OrdersData> {
     const requestOptions = { timeout: 5_000 };
     return forkJoin({
-      orders: this.http.get<unknown>(`${this.baseUrl}/orders`, requestOptions),
+      orders: this.loadOrders(),
       instruments: this.http.get<unknown>(`${this.baseUrl}/instruments`, requestOptions),
       contracts: this.http.get<unknown>(`${this.baseUrl}/contract-types`, requestOptions),
     }).pipe(
       timeout({ first: 5_000 }),
       map(({ orders, instruments, contracts }) => ({
-        orders: validateList(
-          isRecord(orders) ? orders['data'] : undefined,
-          isOrder,
-          (order) => order.id,
-          'orders',
-        ),
+        orders,
         instruments: validateList(
           instruments,
           isInstrument,

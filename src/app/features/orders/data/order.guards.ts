@@ -1,4 +1,4 @@
-import { ContractType, Instrument, Order } from '../models/order.models';
+import { ClosedOrder, ContractType, Instrument, Order } from '../models/order.models';
 import { isFiniteNumber, isRecord } from '../../../shared/util/type-guards';
 
 export type ApiResource = 'orders' | 'instruments' | 'contracts';
@@ -28,6 +28,17 @@ export function isOrder(value: unknown): value is Order {
     isFiniteNumber(value['openTime']) &&
     Number.isFinite(new Date(value['openTime']).getTime()) &&
     isFiniteNumber(value['swap'])
+  );
+}
+
+export function isClosedOrder(value: unknown): value is ClosedOrder {
+  return (
+    isOrder(value) &&
+    isRecord(value) &&
+    isFiniteNumber(value['closePrice']) &&
+    value['closePrice'] > 0 &&
+    isFiniteNumber(value['closeTime']) &&
+    Number.isFinite(new Date(value['closeTime']).getTime())
   );
 }
 

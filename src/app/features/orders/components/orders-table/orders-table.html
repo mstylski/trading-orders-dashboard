@@ -70,6 +70,7 @@
               class="icon-button close-button"
               type="button"
               [attr.aria-label]="'Zamknij grupę ' + group.symbol"
+              [disabled]="closing()"
               (click)="closeSymbol($event, group.symbol)"
             >
               ×
@@ -98,6 +99,7 @@
                   class="icon-button close-button"
                   type="button"
                   [attr.aria-label]="'Zamknij zlecenie nr ' + order.id"
+                  [disabled]="closing()"
                   (click)="closeOrder.emit(order.id)"
                 >
                   ×

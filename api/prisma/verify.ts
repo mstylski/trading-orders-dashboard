@@ -29,6 +29,12 @@ async function main() {
       0,
       'The reference snapshot must not contain pending or completed order creation operations',
     );
+    assert.equal(await prisma.orderClosure.count(), 0, 'The reference orders must all remain open');
+    assert.equal(
+      await prisma.orderClosureOperation.count(),
+      0,
+      'Closure operations must be removed with temporary test orders',
+    );
 
     for (const row of expected.contracts) {
       const actual = contracts.find((item) => item.contractType === row.contractType);

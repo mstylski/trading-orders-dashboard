@@ -5,10 +5,21 @@ import { PLATFORM_ID, RESPONSE_INIT } from '@angular/core';
 import { ApiErrorCode } from '../../../../../api/contracts/api-error-code';
 import { ORDERS_DATA_CONFIG, ordersDataConfig } from '../data/orders-data.config';
 import { QuotesService } from '../data/quotes.service';
-import { AddOrderResult, NewOrder, OrdersData } from '../models/order.models';
+import {
+  AddOrderResult,
+  CloseOrdersResult,
+  NewOrder,
+  Order,
+  OrdersData,
+} from '../models/order.models';
+import { isOrder } from '../data/order.guards';
 import { FakeSocket, testData } from '../testing/fixtures';
 import { QUOTE_SOCKET_FACTORY } from '../data/quote-socket';
-import { OrdersStore, PENDING_ORDER_STORAGE_KEY } from './orders.store';
+import {
+  OrdersStore,
+  PENDING_CLOSURES_STORAGE_KEY,
+  PENDING_ORDER_STORAGE_KEY,
+} from './orders.store';
 
 describe('OrdersStore', () => {
   let store: OrdersStore;
@@ -22,6 +33,16 @@ describe('OrdersStore', () => {
 
   beforeEach(() => {
     sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+    sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    configureStore();
+  });
+  afterEach(() => {
+    http.verify();
+    sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+    sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+  });
+
+  function configureStore(): void {
     sockets = [];
     const createSocket = () => {
       const socket = new FakeSocket();
@@ -40,15 +61,13 @@ describe('OrdersStore', () => {
     });
     store = TestBed.inject(OrdersStore);
     http = TestBed.inject(HttpTestingController);
-  });
-  afterEach(() => {
-    http.verify();
-    sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
-  });
+  }
 
   function load(data: OrdersData = testData): FakeSocket {
     store.load();
-    http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders`).flush({ data: data.orders });
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
+      .flush({ data: data.orders });
     http.expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`).flush(data.instruments);
     http.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`).flush(data.contracts);
     TestBed.tick();
@@ -62,6 +81,58 @@ describe('OrdersStore', () => {
     return results;
   }
 
+  function refresh(orders: readonly Order[]): void {
+    const open = http.expectOne({
+      method: 'GET',
+      url: `${ordersDataConfig.apiBaseUrl}/orders?status=open`,
+    });
+    expect(open.request.transferCache).toBe(false);
+    open.flush({ data: orders });
+  }
+
+  function refreshCreated(order: unknown): void {
+    if (!isOrder(order)) return;
+    refresh([...store.orders().filter((item) => item.id !== order.id), order]);
+  }
+
+  function closeOrders(
+    ids: readonly number[],
+    action: () => import('rxjs').Observable<CloseOrdersResult>,
+  ): CloseOrdersResult {
+    const previous = store.orders();
+    for (const order of previous.filter((item) => ids.includes(item.id))) {
+      if (store.quoteFreshness().get(order.symbol) !== 'current')
+        sockets.at(-1)!.quote(order.symbol);
+    }
+    let result: CloseOrdersResult = { ids: [] };
+    action().subscribe((value) => (result = value));
+    if (!ids.length) return result;
+    for (const order of previous.filter((item) => ids.includes(item.id))) {
+      const request = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/${order.id}/close`);
+      const row = {
+        ...order,
+        closePrice: request.request.body.closePrice,
+        closeTime: 1750444333000,
+      };
+      request.flush({ data: row }, { status: 201, statusText: 'Created' });
+    }
+    refresh(previous.filter((order) => !ids.includes(order.id)));
+    return result;
+  }
+
+  function close(id: number): readonly number[] {
+    if (!store.orders().some((order) => order.id === id)) return [];
+    return closeOrders([id], () => store.closeOrder(id)).ids;
+  }
+
+  function closeSymbol(symbol: string): readonly number[] {
+    const ids = store
+      .orders()
+      .filter((order) => order.symbol === symbol)
+      .map((order) => order.id);
+    return closeOrders(ids, () => store.closeGroup(symbol)).ids;
+  }
+
   function confirm(id = 21, openPrice = 110): void {
     http
       .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
@@ -69,6 +140,7 @@ describe('OrdersStore', () => {
         { data: { ...input, id, openPrice, openTime: 1750444222000, swap: 0 } },
         { status: 201, statusText: 'Created' },
       );
+    refreshCreated({ data: { ...input, id, openPrice, openTime: 1750444222000, swap: 0 } }.data);
   }
 
   it('loads only once, derives groups and preserves initial symbol ordering', () => {
@@ -110,7 +182,7 @@ describe('OrdersStore', () => {
   it('closes individual orders and groups, recalculates totals and returns IDs in source order', () => {
     const socket = load();
     socket.quote();
-    expect(store.closeOrder(10)).toEqual([10]);
+    expect(close(10)).toEqual([10]);
     TestBed.tick();
     expect(store.groups().find((group) => group.symbol === 'BTCUSD')).toMatchObject({
       count: 1,
@@ -119,17 +191,301 @@ describe('OrdersStore', () => {
       profit: 100,
     });
     expect(socket.sent).toHaveLength(1);
-    expect(store.closeGroup('BTCUSD')).toEqual([20]);
+    expect(closeSymbol('BTCUSD')).toEqual([20]);
     TestBed.tick();
     expect(socket.sent.at(-1)).toEqual({ p: '/subscribe/removelist', d: ['BTCUSD'] });
-    expect(store.closeOrder(999)).toEqual([]);
+    expect(close(999)).toEqual([]);
     expect(store.symbols()).toEqual(['BTCUSD', 'EURUSD']);
+  });
+
+  it('persists the close snapshot before HTTP and removes the row after confirmation and a fresh read', () => {
+    load().quote('BTCUSD', 111);
+    const results: CloseOrdersResult[] = [];
+    store.closeOrder(10).subscribe((result) => results.push(result));
+    const request = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`);
+    const pending = store.pendingClosures()[0];
+    expect(pending).toEqual({
+      orderId: 10,
+      key: request.request.headers.get('Idempotency-Key'),
+      closePrice: 111,
+    });
+    expect(JSON.parse(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)!)).toEqual([pending]);
+    expect(store.orders()).toHaveLength(3);
+    expect(store.closing()).toBe(true);
+    const closed = { ...testData.orders[0], closePrice: 111, closeTime: 1750444333000 };
+    request.flush({ data: closed }, { status: 201, statusText: 'Created' });
+    expect(store.orders()).toHaveLength(3);
+    expect(results).toEqual([]);
+    refresh(testData.orders.filter((order) => order.id !== 10));
+    expect(results).toEqual([{ ids: [10] }]);
+    expect(store.orders()).toHaveLength(2);
+    expect(store.groups()[0].count).toBe(1);
+    expect(store.closing()).toBe(false);
+    expect(store.pendingClosures()).toEqual([]);
+    expect(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)).toBeNull();
+  });
+
+  it('restores an uncertain close even when the row is absent and reuses the snapshot after a missing result', () => {
+    load().quote('BTCUSD', 111);
+    add();
+    const create = http.expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` });
+    create.error(new ProgressEvent('error'));
+    const creation = sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY);
+    store.closeOrder(10).subscribe();
+    const first = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`);
+    const pending = store.pendingClosures()[0];
+    first.error(new ProgressEvent('timeout'));
+    http.verify();
+    TestBed.resetTestingModule();
+    configureStore();
+    const remaining = testData.orders.filter(({ id }) => id !== 10);
+    load({ ...testData, orders: remaining }).quote('BTCUSD', 999);
+    expect(store.pendingClosures()).toEqual([]);
+    store.restorePendingClosures();
+    expect(store.recoverableClosures()).toEqual([pending]);
+    expect(store.orders()).toEqual(remaining);
+    const results: CloseOrdersResult[] = [];
+    store.resolveClosure(10).subscribe((value) => results.push(value));
+    const lookup = http.expectOne(
+      `${ordersDataConfig.apiBaseUrl}/orders/10/close/operations/${pending.key}`,
+    );
+    expect(lookup.request.transferCache).toBe(false);
+    lookup.flush({}, { status: 404, statusText: 'Not Found' });
+    expect(results).toEqual([{ ids: [], error: 'operation-not-found' }]);
+    expect(store.pendingClosures()).toEqual([pending]);
+    store.closeOrder(10).subscribe();
+    const retry = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`);
+    expect(retry.request.headers.get('Idempotency-Key')).toBe(pending.key);
+    expect(retry.request.body).toEqual({ closePrice: 111 });
+    const closed = { ...testData.orders[0], closePrice: 111, closeTime: 1750444333000 };
+    retry.flush({ data: closed }, { status: 201, statusText: 'Created' });
+    refresh(remaining);
+    expect(store.pendingClosures()).toEqual([]);
+    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(creation);
+  });
+
+  it('recovers a committed close by key even when the refreshed open set no longer contains it', () => {
+    const pending = { orderId: 10, key: '28d0f7ed-7330-44c4-8b0e-83c29a43e3c2', closePrice: 111 };
+    const closed = { ...testData.orders[0], closePrice: 111, closeTime: 1750444333000 };
+    load({ ...testData, orders: testData.orders.filter((order) => order.id !== 10) });
+    sessionStorage.setItem(PENDING_CLOSURES_STORAGE_KEY, JSON.stringify([pending]));
+    store.restorePendingClosures();
+    const results: CloseOrdersResult[] = [];
+    store.resolveClosure(10).subscribe((result) => results.push(result));
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close/operations/${pending.key}`)
+      .flush({ data: closed });
+    refresh(testData.orders.filter((order) => order.id !== 10));
+    expect(results).toEqual([{ ids: [10] }]);
+    expect(store.pendingClosures()).toEqual([]);
+    http.expectNone((request) => request.method === 'POST');
+  });
+
+  it('refreshes an already-closed conflict and retains a confirmed attempt until a consistent read', () => {
+    load().quote();
+    const results: CloseOrdersResult[] = [];
+    store.closeOrder(10).subscribe((result) => results.push(result));
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`)
+      .flush({ code: ApiErrorCode.OrderAlreadyClosed }, { status: 409, statusText: 'Conflict' });
+    refresh(testData.orders.filter((order) => order.id !== 10));
+    expect(results).toEqual([{ ids: [], error: 'already-closed' }]);
+    expect(store.pendingClosures()).toEqual([]);
+    store.closeOrder(20).subscribe((result) => results.push(result));
+    const confirmed = { ...testData.orders[2], closePrice: 110, closeTime: 1750444333000 };
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/20/close`)
+      .flush({ data: confirmed }, { status: 201, statusText: 'Created' });
+    const stored = sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY);
+    // A valid HTTP response can still include the closed order.
+    refresh(store.orders());
+    expect(results.at(-1)).toEqual({ ids: [], error: 'refresh-failed' });
+    expect(store.closeRefreshRequired()).toBe(true);
+    expect(store.recoverableClosures()).toEqual([]);
+    expect(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)).toBe(stored);
+
+    store.retryCloseRefresh().subscribe((result) => results.push(result));
+    http.expectNone((request) => request.method === 'POST');
+    refresh(store.orders().filter((order) => order.id !== 20));
+    expect(results.at(-1)).toEqual({ ids: [20] });
+    expect(store.closeRefreshRequired()).toBe(false);
+    expect(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)).toBeNull();
+  });
+
+  it.each([
+    { status: 201, uncertainFirst: true },
+    { status: 201, uncertainFirst: false },
+    { status: 409, uncertainFirst: true },
+    { status: 409, uncertainFirst: false },
+  ])(
+    'refreshes a mixed group once (status $status, uncertain response first $uncertainFirst)',
+    ({ status, uncertainFirst }) => {
+      load().quote('BTCUSD', 111);
+      const results: CloseOrdersResult[] = [];
+      store.closeGroup('BTCUSD').subscribe((result) => results.push(result));
+      const uncertain = store.pendingClosures().find(({ orderId }) => orderId === 10)!;
+      const uncertainRequest = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`);
+      const knownRequest = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders/20/close`);
+      const loseResponse = () => uncertainRequest.error(new ProgressEvent('timeout'));
+      const confirmClosed = () => {
+        if (status === 201) {
+          const closed = { ...testData.orders[2], closePrice: 111, closeTime: 1750444333000 };
+          knownRequest.flush({ data: closed }, { status: 201, statusText: 'Created' });
+        } else {
+          knownRequest.flush(
+            { code: ApiErrorCode.OrderAlreadyClosed },
+            { status: 409, statusText: 'Conflict' },
+          );
+        }
+      };
+      const [first, second] = uncertainFirst
+        ? [loseResponse, confirmClosed]
+        : [confirmClosed, loseResponse];
+      first();
+      http.expectNone(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
+      second();
+      refresh(testData.orders.filter((order) => order.id !== 20));
+
+      expect(results).toEqual([{ ids: status === 201 ? [20] : [], error: 'save-failed' }]);
+      expect(store.orders().some((order) => order.id === 20)).toBe(false);
+      expect(store.recoverableClosures()).toEqual([uncertain]);
+      expect(JSON.parse(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)!)).toEqual([
+        uncertain,
+      ]);
+    },
+  );
+
+  it('applies a consistent close refresh after a newer creation refresh fails', () => {
+    load().quote();
+    const results: CloseOrdersResult[] = [];
+    store.closeOrder(10).subscribe((value) => {
+      expect(store.orders().some((order) => order.id === 10)).toBe(false);
+      results.push(value);
+    });
+    const closed = { ...testData.orders[0], closePrice: 110, closeTime: 1750444333000 };
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`)
+      .flush({ data: closed }, { status: 201, statusText: 'Created' });
+    const older = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
+
+    const creation = add();
+    const created = { ...input, id: 91, openPrice: 110, openTime: 1750444222000, swap: 0 };
+    http
+      .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
+      .flush({ data: created }, { status: 201, statusText: 'Created' });
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
+      .flush({}, { status: 503, statusText: 'Unavailable' });
+    expect(creation).toEqual([{ error: 'save-failed' }]);
+    expect(results).toEqual([]);
+    expect(store.pendingClosures()).toHaveLength(1);
+
+    older.flush({ data: testData.orders.filter(({ id }) => id !== 10) });
+    expect(results).toEqual([{ ids: [10] }]);
+    expect(store.pendingClosures()).toEqual([]);
+    expect(store.pendingOrder()).not.toBeNull();
+  });
+
+  it('withholds close success when the older refresh is skipped and the applied snapshot still has the row', () => {
+    load().quote();
+    const results: CloseOrdersResult[] = [];
+    store.closeOrder(10).subscribe((value) => results.push(value));
+    const closed = { ...testData.orders[0], closePrice: 110, closeTime: 1750444333000 };
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`)
+      .flush({ data: closed }, { status: 201, statusText: 'Created' });
+    const older = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
+
+    const creation = add();
+    const created = { ...input, id: 91, openPrice: 110, openTime: 1750444222000, swap: 0 };
+    http
+      .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
+      .flush({ data: created }, { status: 201, statusText: 'Created' });
+    refresh([...testData.orders, created]);
+    expect(creation).toEqual([{ order: created }]);
+
+    older.flush({ data: testData.orders.filter(({ id }) => id !== 10) });
+    expect(store.orders().map(({ id }) => id)).toEqual([10, 11, 20, 91]);
+    expect(results).toEqual([{ ids: [], error: 'refresh-failed' }]);
+    expect(store.closeRefreshRequired()).toBe(true);
+
+    store.retryCloseRefresh().subscribe((value) => results.push(value));
+    refresh(store.orders().filter(({ id }) => id !== 10));
+    expect(results.at(-1)).toEqual({ ids: [10] });
+    expect(store.orders().map(({ id }) => id)).toEqual([11, 20, 91]);
+  });
+
+  it('requires a fresh quote only for a new closure and blocks duplicate clicks while saving', () => {
+    const socket = load();
+    const results: CloseOrdersResult[] = [];
+    store.closeOrder(10).subscribe((result) => results.push(result));
+    expect(results).toEqual([{ ids: [], error: 'stale-quote' }]);
+    expect(store.pendingClosures()).toEqual([]);
+    socket.quote();
+    store.closeOrder(10).subscribe();
+    store.closeOrder(10).subscribe((result) => results.push(result));
+    expect(results.at(-1)).toEqual({ ids: [], error: 'saving' });
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`)
+      .error(new ProgressEvent('error'));
+  });
+
+  it('never appends a historical creation replay that has already been closed', () => {
+    load().quote('BTCUSD', 110);
+    add();
+    const first = http.expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` });
+    first.error(new ProgressEvent('timeout'));
+    const result = add();
+    const historic = { ...input, id: 91, openPrice: 110, openTime: 1750444222000, swap: 0 };
+    const retry = http.expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` });
+    expect(retry.request.headers.get('Idempotency-Key')).toBe(
+      first.request.headers.get('Idempotency-Key'),
+    );
+    expect(retry.request.body).toEqual(first.request.body);
+    retry.flush({ data: historic }, { status: 201, statusText: 'Created' });
+    refresh(testData.orders);
+    expect(result).toEqual([{ order: historic }]);
+    expect(store.orders()).toEqual(testData.orders);
+    expect(store.pendingOrder()).toBeNull();
+    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
+  });
+
+  it('ignores an older creation refresh that completes after a newer close refresh', () => {
+    load().quote();
+    add();
+    const created = { ...input, id: 91, openPrice: 110, openTime: 1750444222000, swap: 0 };
+    http
+      .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
+      .flush({ data: created }, { status: 201, statusText: 'Created' });
+    const older = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
+    store.closeOrder(10).subscribe();
+    const closed = { ...testData.orders[0], closePrice: 110, closeTime: 1750444333000 };
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`)
+      .flush({ data: closed }, { status: 201, statusText: 'Created' });
+    refresh([...testData.orders.filter((order) => order.id !== 10), created]);
+    older.flush({ data: [...testData.orders, created] });
+    expect(store.orders().some((order) => order.id === 10)).toBe(false);
+  });
+
+  it('cancels the authoritative refresh and retains creation identity when the page is destroyed', () => {
+    load().quote();
+    add();
+    const created = { ...input, id: 91, openPrice: 110, openTime: 1750444222000, swap: 0 };
+    http
+      .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
+      .flush({ data: created }, { status: 201, statusText: 'Created' });
+    const refresh = http.expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
+    const stored = sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY);
+    TestBed.resetTestingModule();
+    expect(refresh.cancelled).toBe(true);
+    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
   });
 
   it('keeps the selected form symbol subscribed after closing a group', () => {
     const socket = load();
     store.selectFormSymbol('BTCUSD');
-    expect(store.closeGroup('BTCUSD')).toEqual([10, 20]);
+    expect(closeSymbol('BTCUSD')).toEqual([10, 20]);
     TestBed.tick();
     expect(socket.sent).toHaveLength(1);
     store.selectFormSymbol(null);
@@ -140,8 +496,8 @@ describe('OrdersStore', () => {
   it('reopens a deleted group only after a fresh resubscription quote', () => {
     const socket = load();
     socket.quote();
-    store.closeGroup('BTCUSD');
-    store.closeGroup('EURUSD');
+    closeSymbol('BTCUSD');
+    closeSymbol('EURUSD');
     TestBed.tick();
     expect(store.groups()).toEqual([]);
     store.selectFormSymbol('BTCUSD');
@@ -182,6 +538,9 @@ describe('OrdersStore', () => {
       { data: { ...input, id: 91, openPrice: 112, openTime: 1750444222000, swap: 0 } },
       { status: 201, statusText: 'Created' },
     );
+    refreshCreated(
+      { data: { ...input, id: 91, openPrice: 112, openTime: 1750444222000, swap: 0 } }.data,
+    );
     expect(results).toMatchObject([
       { order: { id: 91, openPrice: 112, openTime: 1750444222000, swap: 0 } },
     ]);
@@ -189,7 +548,7 @@ describe('OrdersStore', () => {
     socket.quote('BTCUSD', 114);
     expect(store.orders().at(-1)?.openPrice).toBe(112);
     expect(store.groups()[0].orders.at(-1)?.profit).toBe(1);
-    store.closeOrder(91);
+    close(91);
     const next = add();
     confirm(120, 114);
     expect(next).toMatchObject([{ order: { id: 120 } }]);
@@ -240,6 +599,7 @@ describe('OrdersStore', () => {
         { data: { ...body, id: 91, openTime: 1750444222000, swap: 0 } },
         { status: 201, statusText: 'Created' },
       );
+      refreshCreated({ data: { ...body, id: 91, openTime: 1750444222000, swap: 0 } }.data);
       expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
     },
   );
@@ -258,6 +618,7 @@ describe('OrdersStore', () => {
     expect(retry.request.headers.get('Idempotency-Key')).toBe(pending.key);
     expect(retry.request.body).toEqual(pending.request);
     retry.flush({ data: committed }, { status: 201, statusText: 'Created' });
+    refreshCreated({ data: committed }.data);
     expect(store.orders()).toEqual([...testData.orders, committed]);
     expect(store.pendingOrder()).toBeNull();
     expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
@@ -293,6 +654,7 @@ describe('OrdersStore', () => {
       { data: { ...body, id: 91, openTime: 1750444222000, swap: 0 } },
       { status: 201, statusText: 'Created' },
     );
+    refreshCreated({ data: { ...body, id: 91, openTime: 1750444222000, swap: 0 } }.data);
     expect(store.pendingOrder()).toBeNull();
   });
 
@@ -306,12 +668,18 @@ describe('OrdersStore', () => {
       { data: { ...first.request.body, id: 91, openTime: 1750444222000, swap: 0 } },
       { status: 201, statusText: 'Created' },
     );
+    refreshCreated(
+      { data: { ...first.request.body, id: 91, openTime: 1750444222000, swap: 0 } }.data,
+    );
     add();
     const next = http.expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` });
     expect(next.request.headers.get('Idempotency-Key')).not.toBe(firstKey);
     next.flush(
       { data: { ...next.request.body, id: 92, openTime: 1750444223000, swap: 0 } },
       { status: 201, statusText: 'Created' },
+    );
+    refreshCreated(
+      { data: { ...next.request.body, id: 92, openTime: 1750444223000, swap: 0 } }.data,
     );
     expect(
       store
@@ -364,11 +732,31 @@ describe('OrdersStore', () => {
         url: `${ordersDataConfig.apiBaseUrl}/orders/operations/${legacyKey}`,
       })
       .flush({ data: order }, { status: 201, statusText: 'Created' });
+    refreshCreated({ data: order }.data);
     expect(results).toEqual([{ order }]);
     expect(store.orders().filter((row) => row.id === 91)).toEqual([order]);
     expect(store.legacyPending()).toBeNull();
     expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
     http.expectNone((request) => request.method === 'POST');
+  });
+
+  it('confirms a legacy creation whose order is absent from the current open list', () => {
+    load();
+    restoreLegacy();
+    const order = { ...legacyRequest, id: 91, swap: 0 };
+    const results: AddOrderResult[] = [];
+    store.resolveLegacyOrder().subscribe((result) => results.push(result));
+    http
+      .expectOne({
+        method: 'GET',
+        url: `${ordersDataConfig.apiBaseUrl}/orders/operations/${legacyKey}`,
+      })
+      .flush({ data: order }, { status: 201, statusText: 'Created' });
+    refresh(testData.orders);
+    expect(results).toEqual([{ order }]);
+    expect(store.orders()).toEqual(testData.orders);
+    expect(store.legacyPending()).toBeNull();
+    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
   });
 
   it.each([0, 404, 500])(
@@ -401,6 +789,7 @@ describe('OrdersStore', () => {
         { data: { ...legacyRequest, id: 91, swap: 0, openTime: legacyRequest.openTime + 1 } },
         { status: 201, statusText: 'Created' },
       );
+    http.expectNone(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
     expect(results).toEqual([{ error: 'save-failed' }]);
     expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
     expect(store.orders()).toHaveLength(3);
@@ -537,7 +926,7 @@ describe('OrdersStore', () => {
       expect(setSymbols).toHaveBeenCalledTimes(1);
       expect(sockets[1].sent).toEqual([{ p: '/subscribe/addlist', d: ['BTCUSD', 'EURUSD'] }]);
 
-      store.closeGroup('BTCUSD');
+      closeSymbol('BTCUSD');
       TestBed.tick();
       expect(setSymbols).toHaveBeenCalledTimes(2);
       expect(sockets[1].sent.at(-1)).toEqual({ p: '/subscribe/removelist', d: ['BTCUSD'] });
@@ -574,6 +963,7 @@ describe('OrdersStore on the server', () => {
       });
       const serverStore = TestBed.inject(OrdersStore);
       expect(serverStore.restorePendingOrder()).toBeNull();
+      serverStore.restorePendingClosures();
       expect(read).not.toHaveBeenCalled();
       expect(write).not.toHaveBeenCalled();
       expect(remove).not.toHaveBeenCalled();
@@ -605,7 +995,9 @@ describe('OrdersStore on the server', () => {
     expect(responseInit.status).toBe(503);
     expect(serverStore.status()).toBe('error');
     serverStore.load();
-    serverHttp.expectOne(`${ordersDataConfig.apiBaseUrl}/orders`).flush({ data: testData.orders });
+    serverHttp
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
+      .flush({ data: testData.orders });
     serverHttp.expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`).flush(testData.instruments);
     serverHttp.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`).flush(testData.contracts);
     expect(serverStore.status()).toBe('ready');
@@ -631,7 +1023,7 @@ describe('OrdersStore on the server', () => {
       const serverHttp = TestBed.inject(HttpTestingController);
       serverStore.load();
       serverHttp
-        .expectOne(`${ordersDataConfig.apiBaseUrl}/orders`)
+        .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
         .flush({ data: testData.orders });
       serverHttp
         .expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`)

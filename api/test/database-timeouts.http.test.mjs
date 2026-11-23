@@ -210,10 +210,7 @@ describe('Database deadlines (real TCP server, real PostgreSQL and real NestJS p
         assert.equal(invalidOrder.body.statusCode, 400);
         assert.equal(invalidOrder.body.error, 'Bad Request');
         assert(Array.isArray(invalidOrder.body.message));
-        assert.deepEqual(await get(api.baseUrl, '/orders?status=closed'), {
-          status: 200,
-          body: { data: [] },
-        });
+        assertDatabaseFailure(await get(api.baseUrl, '/orders?status=closed'));
         assert.deepEqual(await get(api.baseUrl, '/orders?status=invalid'), {
           status: 400,
           body: {

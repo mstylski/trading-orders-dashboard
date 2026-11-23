@@ -1,8 +1,24 @@
 import {
   AddOrderError,
+  CloseOrderError,
   PriceUnavailableReason,
   ProfitUnavailableReason,
 } from '../models/order.models';
+
+export const closeOrderErrorLabel: Record<CloseOrderError, string> = {
+  'invalid-input': 'Nieprawidłowe dane zamknięcia.',
+  'stale-quote': 'Zamknięcie wymaga świeżego, dodatniego kwotowania. Poczekaj na aktualną cenę.',
+  saving: 'Trwa potwierdzanie zamknięcia.',
+  'unknown-order': 'Zlecenie nie istnieje. Odśwież dane.',
+  'already-closed': 'Zlecenie zostało już zamknięte w innym żądaniu. Zaktualizowano listę.',
+  'idempotency-conflict':
+    'Klucz zamknięcia został użyty z innymi danymi. Sprawdź zapisane zlecenia.',
+  'operation-not-found':
+    'Brak zapisanego wyniku. Zachowano klucz i cenę. Sprawdź wynik ponownie lub ponów zamknięcie z tymi samymi danymi.',
+  'refresh-failed': 'Zlecenie jest już zamknięte. Nie udało się odświeżyć listy.',
+  'save-failed':
+    'Nie udało się potwierdzić zamknięcia. Zachowano klucz i cenę; sprawdź wynik lub ponów próbę.',
+};
 
 export const profitReasonLabel: Record<ProfitUnavailableReason, string> = {
   'missing-contract': 'Brak wartości kontraktu dla tego instrumentu.',

@@ -6,6 +6,37 @@ export interface PendingOrder {
   readonly request: CreateOrderRequest;
 }
 
+export interface PendingClosure {
+  readonly key: string;
+  readonly orderId: number;
+  readonly closePrice: number;
+}
+
+export function readPendingClosures(value: unknown): readonly PendingClosure[] | null {
+  if (!Array.isArray(value)) return null;
+  const valid = value.every(
+    (item: unknown) =>
+      isRecord(item) &&
+      Object.keys(item).length === 3 &&
+      typeof item['key'] === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        item['key'],
+      ) &&
+      typeof item['orderId'] === 'number' &&
+      Number.isSafeInteger(item['orderId']) &&
+      item['orderId'] > 0 &&
+      typeof item['closePrice'] === 'number' &&
+      Number.isFinite(item['closePrice']) &&
+      item['closePrice'] > 0,
+  );
+  if (!valid) return null;
+  const pending = value as PendingClosure[];
+  return new Set(pending.map((item) => item.orderId)).size === pending.length &&
+    new Set(pending.map((item) => item.key.toLowerCase())).size === pending.length
+    ? pending
+    : null;
+}
+
 export interface LegacyPendingOrder {
   readonly key: string;
   readonly request: CreateOrderRequest & { readonly openTime: number };
