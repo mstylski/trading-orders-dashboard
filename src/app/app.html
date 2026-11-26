@@ -1,0 +1,66 @@
+<div class="app-shell">
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Trading Desk — strona główna">
+      <span class="brand-mark" aria-hidden="true"
+        ><svg viewBox="0 0 24 24" width="22" height="22">
+          <path class="brand-mark-path" d="M5 17V10m7 7V5m7 12v-7" /></svg
+      ></span>
+      <span>Trading<span class="brand-light">Desk</span></span>
+    </a>
+    <div class="account-actions">
+      @if (auth.user(); as user) {
+        <span data-testid="account-login">{{ user.login }}</span>
+        <button type="button" class="button secondary" [disabled]="busy()" (click)="logout()">
+          Wyloguj
+        </button>
+      }
+      <app-theme-switcher />
+    </div>
+  </header>
+  @if (logoutError(); as message) {
+    <p class="auth-error" role="alert">{{ message }}</p>
+  }
+  @if (auth.user(); as user) {
+    @for (account of [user]; track account) {
+      <app-orders-page />
+    }
+  } @else if (auth.unavailable()) {
+    <main class="login-panel">
+      <h1>Nie udało się sprawdzić sesji</h1>
+      <button class="button secondary" (click)="auth.initialize().subscribe()">
+        Spróbuj ponownie
+      </button>
+    </main>
+  } @else {
+    <main class="login-panel">
+      <h1>Zaloguj się</h1>
+      <form (submit)="login($event, username.value, password)">
+        <label for="login">Login</label>
+        <input
+          id="login"
+          #username
+          name="username"
+          required
+          maxlength="128"
+          autocomplete="username"
+          [attr.aria-describedby]="loginError() ? 'login-error' : null"
+        />
+        <label for="password">Hasło</label>
+        <input
+          id="password"
+          #password
+          name="password"
+          type="password"
+          required
+          maxlength="256"
+          autocomplete="current-password"
+          [attr.aria-describedby]="loginError() ? 'login-error' : null"
+        />
+        @if (loginError(); as message) {
+          <p id="login-error" class="auth-error" role="alert">{{ message }}</p>
+        }
+        <button type="submit" class="button primary" [disabled]="busy()">Zaloguj się</button>
+      </form>
+    </main>
+  }
+</div>

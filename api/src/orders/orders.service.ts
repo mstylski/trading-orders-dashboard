@@ -17,16 +17,20 @@ export class OrdersService {
 
   // Resolve an existing operation without submitting its legacy payload or
   // changing the request hash. A missing record never authorizes a new write.
-  async findCreation(suppliedKey: string): Promise<CreationResult> {
+  async findCreation(userId: number, suppliedKey: string): Promise<CreationResult> {
     if (!isUUID(suppliedKey)) throw new BadRequestException('Operation key must be a UUID');
     const saved = await this.prisma.client.orderCreation.findUnique({
-      where: { scope_key: { scope: creationScope, key: suppliedKey.toLowerCase() } },
+      where: { userId_scope_key: { userId, scope: creationScope, key: suppliedKey.toLowerCase() } },
     });
     if (!saved) throw new NotFoundException('Order operation not found');
     return replayCreation(saved, saved.requestHash);
   }
 
-  async create(input: CreateOrderDto, suppliedKey: string | undefined): Promise<CreationResult> {
+  async create(
+    userId: number,
+    input: CreateOrderDto,
+    suppliedKey: string | undefined,
+  ): Promise<CreationResult> {
     if (typeof suppliedKey !== 'string' || !isUUID(suppliedKey)) {
       throw new BadRequestException('Idempotency-Key must be a UUID');
     }
@@ -40,7 +44,7 @@ export class OrdersService {
       openPrice: input.openPrice,
     };
     const requestHash = createHash('sha256').update(JSON.stringify(normalizedInput)).digest('hex');
-    const where = { scope_key: { scope: creationScope, key } };
+    const where = { userId_scope_key: { userId, scope: creationScope, key } };
     const existing = await this.prisma.client.orderCreation.findUnique({ where });
     if (existing) return replayCreation(existing, requestHash);
 
@@ -48,7 +52,7 @@ export class OrdersService {
       return await this.prisma.client.$transaction(async (tx) => {
         // The unique reservation blocks concurrent requests until this complete
         // transaction commits or rolls back. No pending reservation is committed.
-        await tx.orderCreation.create({ data: { scope: creationScope, key, requestHash } });
+        await tx.orderCreation.create({ data: { userId, scope: creationScope, key, requestHash } });
         const instrument = await tx.instrument.findUnique({
           where: { symbol: input.symbol },
           select: { symbol: true },
@@ -56,6 +60,7 @@ export class OrdersService {
         if (!instrument) throw new NotFoundException('Instrument not found');
         const row = await tx.order.create({
           data: {
+            userId,
             symbol: input.symbol,
             side: input.side,
             size: new Prisma.Decimal(input.size.toString()),
@@ -83,11 +88,15 @@ export class OrdersService {
     }
   }
 
-  async findClosure(suppliedId: string, suppliedKey: string): Promise<ClosureResult> {
+  async findClosure(
+    userId: number,
+    suppliedId: string,
+    suppliedKey: string,
+  ): Promise<ClosureResult> {
     const orderId = parseOrderId(suppliedId);
     if (!isUUID(suppliedKey)) throw new BadRequestException('Operation key must be a UUID');
     const saved = await this.prisma.client.orderClosureOperation.findUnique({
-      where: { scope_key: { scope: closureScope, key: suppliedKey.toLowerCase() } },
+      where: { userId_scope_key: { userId, scope: closureScope, key: suppliedKey.toLowerCase() } },
     });
     if (!saved || saved.orderId !== orderId) {
       throw new NotFoundException('Order closure operation not found');
@@ -96,6 +105,7 @@ export class OrdersService {
   }
 
   async close(
+    userId: number,
     suppliedId: string,
     input: CloseOrderDto,
     suppliedKey: string | undefined,
@@ -108,20 +118,25 @@ export class OrdersService {
     const requestHash = createHash('sha256')
       .update(JSON.stringify({ orderId: Number(orderId), closePrice: input.closePrice }))
       .digest('hex');
-    const where = { scope_key: { scope: closureScope, key } };
+    const where = { userId_scope_key: { userId, scope: closureScope, key } };
     // Replay wins over the current order state. A successful old response is
     // historical and must remain identical after the order has become closed.
-    const existing = await this.prisma.client.orderClosureOperation.findUnique({ where });
-    if (existing) return replayClosure(existing, requestHash);
 
     const write = { entity: 'operation' as 'operation' | 'closure' | 'result' };
     try {
       return await this.prisma.client.$transaction(async (tx) => {
-        await tx.orderClosureOperation.create({ data: { scope: closureScope, key, requestHash } });
-        const row = await tx.order.findUnique({ where: { id: orderId }, select: orderSelect });
+        const row = await tx.order.findUnique({
+          where: { userId_id: { userId, id: orderId } },
+          select: orderSelect,
+        });
         if (!row) throw new NotFoundException('Order not found');
+        const existing = await tx.orderClosureOperation.findUnique({ where });
+        if (existing) return replayClosure(existing, requestHash);
+        await tx.orderClosureOperation.create({
+          data: { userId, scope: closureScope, key, requestHash },
+        });
         const subMillisecondTimes = await tx.$queryRaw<{ id: bigint }[]>`
-          SELECT id FROM public.orders WHERE id = ${orderId}
+          SELECT id FROM public.orders WHERE id = ${orderId} AND user_id = ${userId}
           AND open_time <> date_trunc('milliseconds', open_time)
         `;
         if (subMillisecondTimes.length) invalidOrder();
@@ -132,6 +147,7 @@ export class OrdersService {
         const closure = await tx.orderClosure.create({
           data: {
             orderId,
+            userId,
             closePrice: new Prisma.Decimal(input.closePrice.toString()),
             closeTime: new Date(),
           },
@@ -159,7 +175,7 @@ export class OrdersService {
     }
   }
 
-  async list(status?: string): Promise<{ data: (Order | ClosedOrder)[] }> {
+  async list(userId: number, status?: string): Promise<{ data: (Order | ClosedOrder)[] }> {
     if (status !== undefined && typeof status !== 'string') {
       throw new BadRequestException('status must be open or closed');
     }
@@ -180,7 +196,7 @@ export class OrdersService {
         const subMillisecondTimes = await tx.$queryRaw<{ id: bigint }[]>`
           SELECT o.id FROM public.orders o
           LEFT JOIN public.order_closures c ON c.order_id = o.id
-          WHERE ${closed ? Prisma.sql`c.order_id IS NOT NULL` : Prisma.sql`c.order_id IS NULL`}
+          WHERE o.user_id = ${userId} AND ${closed ? Prisma.sql`c.order_id IS NOT NULL` : Prisma.sql`c.order_id IS NULL`}
           AND (o.open_time <> date_trunc('milliseconds', o.open_time)
                OR c.close_time <> date_trunc('milliseconds', c.close_time))
           LIMIT 1
@@ -188,7 +204,7 @@ export class OrdersService {
         if (subMillisecondTimes.length) invalidOrder();
         return tx.order.findMany({
           select: closedOrderSelect,
-          where: { closure: closed ? { isNot: null } : { is: null } },
+          where: { userId, closure: closed ? { isNot: null } : { is: null } },
           // Show new rows first, newest ID first, then preserve the snapshot's
           // original order. displayOrder is internal and never enters JSON.
           orderBy: [{ displayOrder: { sort: 'asc', nulls: 'first' } }, { id: 'desc' }],

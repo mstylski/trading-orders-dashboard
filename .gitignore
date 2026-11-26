@@ -10,11 +10,26 @@ src/**/*.js
 # Node
 /node_modules
 /api/prisma/generated/
+
+# Local environment and credentials
 .env
 .env.*
+.env-*
 !.env.example
-npm-debug.log
-yarn-error.log
+.envrc
+.npmrc
+.netrc
+.pgpass
+pgpass.conf
+.pg_service.conf
+pg_service.conf
+.aws/
+.ssh/
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
 
 # IDEs and editors
 .idea/
@@ -41,8 +56,6 @@ yarn-error.log
 /coverage
 /playwright-report/
 /test-results/
-/libpeerconnection.log
-testem.log
 /typings
 __screenshots__/
 

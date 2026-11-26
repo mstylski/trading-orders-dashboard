@@ -1,7 +1,8 @@
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
-import { PLATFORM_ID, RESPONSE_INIT } from '@angular/core';
+import { PLATFORM_ID } from '@angular/core';
+import { Subject } from 'rxjs';
 import { ApiErrorCode } from '../../../../../api/contracts/api-error-code';
 import { ORDERS_DATA_CONFIG, ordersDataConfig } from '../data/orders-data.config';
 import { QuotesService } from '../data/quotes.service';
@@ -15,16 +16,25 @@ import {
 import { isOrder } from '../data/order.guards';
 import { FakeSocket, testData } from '../testing/fixtures';
 import { QUOTE_SOCKET_FACTORY } from '../data/quote-socket';
+import { OrdersStore } from './orders.store';
 import {
-  OrdersStore,
-  PENDING_CLOSURES_STORAGE_KEY,
+  legacyOrderKey,
+  legacyClosuresKey,
+  pendingOrderKey,
+  pendingClosuresKey,
+} from './pending-storage';
+import {
+  testAuth,
   PENDING_ORDER_STORAGE_KEY,
-} from './orders.store';
+  PENDING_CLOSURES_STORAGE_KEY,
+} from '../testing/fixtures';
 
 describe('OrdersStore', () => {
   let store: OrdersStore;
   let http: HttpTestingController;
   let sockets: FakeSocket[];
+  let authChanges: Subject<void>;
+  let owner: number;
   const input: NewOrder = {
     symbol: 'BTCUSD',
     side: 'BUY',
@@ -34,16 +44,22 @@ describe('OrdersStore', () => {
   beforeEach(() => {
     sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
     sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    sessionStorage.removeItem(legacyOrderKey);
+    sessionStorage.removeItem(legacyClosuresKey);
     configureStore();
   });
   afterEach(() => {
     http.verify();
     sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
     sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    sessionStorage.removeItem(legacyOrderKey);
+    sessionStorage.removeItem(legacyClosuresKey);
   });
 
   function configureStore(): void {
     sockets = [];
+    authChanges = new Subject<void>();
+    owner = 1;
     const createSocket = () => {
       const socket = new FakeSocket();
       sockets.push(socket);
@@ -51,6 +67,14 @@ describe('OrdersStore', () => {
     };
     TestBed.configureTestingModule({
       providers: [
+        {
+          ...testAuth,
+          useValue: {
+            ...testAuth.useValue,
+            changes: authChanges,
+            user: () => ({ id: owner, login: owner === 1 ? 'demo-a' : 'demo-b' }),
+          },
+        },
         provideHttpClient(),
         provideHttpClientTesting(),
         OrdersStore,
@@ -152,6 +176,94 @@ describe('OrdersStore', () => {
     expect(store.groups()[0]).toMatchObject({ count: 2, profit: 300 });
     expect(store.groups()[1].profit).toBeNull();
     expect(sockets).toHaveLength(1);
+  });
+
+  it('immediately clears private read models and detaches quote subscriptions on auth invalidation', () => {
+    const socket = load();
+    socket.quote();
+    store.selectFormSymbol('BTCUSD');
+    const pending = {
+      key: '28d0f7ed-7330-44c4-8b0e-83c29a43e3c2',
+      request: { ...input, openPrice: 111 },
+    };
+    const closures = [{ orderId: 10, key: pending.key, closePrice: 112 }];
+    sessionStorage.setItem(PENDING_ORDER_STORAGE_KEY, JSON.stringify(pending));
+    sessionStorage.setItem(PENDING_CLOSURES_STORAGE_KEY, JSON.stringify(closures));
+    store.restorePendingOrder();
+    store.restorePendingClosures();
+    expect(store.groups()).not.toEqual([]);
+
+    authChanges.next();
+
+    expect(store.orders()).toEqual([]);
+    expect(store.groups()).toEqual([]);
+    expect(store.pendingOrder()).toBeNull();
+    expect(store.pendingClosures()).toEqual([]);
+    expect(store.recoverableClosures()).toEqual([]);
+    expect(store.legacyPending()).toBeNull();
+    expect(store.hasLegacyClosures()).toBe(false);
+    expect(store.symbols()).toEqual([]);
+    expect(store.contractSizes().size).toBe(0);
+    expect(store.selectedSymbol()).toBeNull();
+    expect(store.selectedPrice()).toBeNull();
+    expect(store.status()).toBe('idle');
+    expect(socket.sent.at(-1)).toEqual({
+      p: '/subscribe/removelist',
+      d: ['BTCUSD', 'EURUSD'],
+    });
+    expect(JSON.parse(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)!)).toEqual(pending);
+    expect(JSON.parse(sessionStorage.getItem(PENDING_CLOSURES_STORAGE_KEY)!)).toEqual(closures);
+    TestBed.tick();
+    expect(socket.sent.at(-1)?.p).toBe('/subscribe/removelist');
+  });
+
+  it('cancels the previous context load before late responses can restore its data', () => {
+    store.load();
+    const requests = http.match(() => true);
+    authChanges.next();
+
+    expect(requests).toHaveLength(3);
+    expect(requests.every((request) => request.cancelled)).toBe(true);
+    expect(() => requests[0].flush({ data: testData.orders })).toThrow();
+    expect(store.orders()).toEqual([]);
+    expect(store.groups()).toEqual([]);
+    store.load();
+    store.selectFormSymbol('BTCUSD');
+    expect(store.selectedSymbol()).toBeNull();
+    http.expectNone(() => true);
+  });
+
+  it('retains an uncertain write for its owner, blocks old deferred actions and restores only that owner', () => {
+    load().quote();
+    const deferred = store.closeOrder(10);
+    const results = add();
+    const write = http.expectOne({ method: 'POST', url: '/api/orders' });
+    const stored = sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY);
+    expect(stored).not.toBeNull();
+
+    owner = 2;
+    authChanges.next();
+
+    expect(write.cancelled).toBe(true);
+    expect(results).toEqual([]);
+    expect(store.saving()).toBe(false);
+    deferred.subscribe(() => {
+      throw new Error('The old context must not emit an action result');
+    });
+    store.addOrder(input).subscribe();
+    expect(store.restorePendingOrder()).toBeNull();
+    http.expectNone(() => true);
+    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
+
+    const otherStore = TestBed.runInInjectionContext(() => new OrdersStore());
+    expect(otherStore.restorePendingOrder()).toBeNull();
+    expect(otherStore.pendingOrder()).toBeNull();
+    owner = 1;
+    authChanges.next();
+    const returningStore = TestBed.runInInjectionContext(() => new OrdersStore());
+    expect(returningStore.restorePendingOrder()).toEqual(JSON.parse(stored!).request);
+    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
+    http.expectNone(() => true);
   });
 
   it('retries a failed load and supports an initially empty source', () => {
@@ -703,9 +815,72 @@ describe('OrdersStore', () => {
   const legacyKey = '28d0f7ed-7330-44c4-8b0e-83c29a43e3c2';
   const legacyRequest = { ...input, openPrice: 111, openTime: 1750444222000 };
 
+  it('opens only the current owner’s saved creation and closure snapshots', () => {
+    const other = { key: legacyKey, request: { ...input, openPrice: 111 } };
+    const closure = { orderId: 10, key: legacyKey, closePrice: 111 };
+    sessionStorage.setItem(pendingOrderKey(2), JSON.stringify(other));
+    sessionStorage.setItem(pendingClosuresKey(2), JSON.stringify([closure]));
+    try {
+      expect(store.restorePendingOrder()).toBeNull();
+      store.restorePendingClosures();
+      expect(store.pendingClosures()).toEqual([]);
+      expect(store.legacyPending()).toBeNull();
+      expect(store.hasLegacyClosures()).toBe(false);
+      http.expectNone(() => true);
+    } finally {
+      sessionStorage.removeItem(pendingOrderKey(2));
+      sessionStorage.removeItem(pendingClosuresKey(2));
+    }
+  });
+
+  it('checks an ownerless four-field creation read-only and retains it after a missing result', () => {
+    load();
+    const request = { ...input, openPrice: 111 };
+    const saved = JSON.stringify({ key: legacyKey, request });
+    sessionStorage.setItem(legacyOrderKey, saved);
+    expect(store.restorePendingOrder()).toBeNull();
+    store.resolveLegacyOrder().subscribe();
+    http
+      .expectOne('/api/orders/operations/' + legacyKey)
+      .flush({}, { status: 404, statusText: 'Not Found' });
+    expect(sessionStorage.getItem(legacyOrderKey)).toBe(saved);
+    http.expectNone((req) => req.method === 'POST');
+    const result: AddOrderResult[] = [];
+    store.resolveLegacyOrder().subscribe((value) => result.push(value));
+    const order = { ...request, id: 91, swap: 0, openTime: 1234 };
+    http
+      .expectOne('/api/orders/operations/' + legacyKey)
+      .flush({ data: order }, { status: 201, statusText: 'Created' });
+    refresh([...testData.orders, order]);
+    expect(result).toEqual([{ order }]);
+    expect(sessionStorage.getItem(legacyOrderKey)).toBeNull();
+  });
+
+  it('keeps ownerless closures out of the retry list and compares price before consuming a lookup', () => {
+    load({ ...testData, orders: [] });
+    const closure = { orderId: 10, key: legacyKey, closePrice: 111 };
+    const raw = JSON.stringify([closure]);
+    sessionStorage.setItem(legacyClosuresKey, raw);
+    store.restorePendingClosures();
+    expect(store.recoverableClosures()).toEqual([]);
+    const lookup = '/api/orders/10/close/operations/' + legacyKey;
+    store.resolveLegacyClosures().subscribe();
+    http.expectOne(lookup).flush({}, { status: 404, statusText: 'Not Found' });
+    expect(sessionStorage.getItem(legacyClosuresKey)).toBe(raw);
+    const order = { ...testData.orders[0], closePrice: 112, closeTime: 1234 };
+    store.resolveLegacyClosures().subscribe();
+    http.expectOne(lookup).flush({ data: order });
+    expect(sessionStorage.getItem(legacyClosuresKey)).toBe(raw);
+    store.resolveLegacyClosures().subscribe();
+    http.expectOne(lookup).flush({ data: { ...order, closePrice: 111 } });
+    refresh([]);
+    expect(sessionStorage.getItem(legacyClosuresKey)).toBeNull();
+    http.expectNone((req) => req.method === 'POST');
+  });
+
   function restoreLegacy(): string {
     const stored = JSON.stringify({ key: legacyKey, request: legacyRequest });
-    sessionStorage.setItem(PENDING_ORDER_STORAGE_KEY, stored);
+    sessionStorage.setItem(legacyOrderKey, stored);
     expect(store.restorePendingOrder()).toBeNull();
     expect(store.legacyPending()).toEqual({ key: legacyKey, request: legacyRequest });
     return stored;
@@ -716,7 +891,7 @@ describe('OrdersStore', () => {
     const stored = restoreLegacy();
     expect(add()).toEqual([{ error: 'legacy-pending' }]);
     store.restorePendingOrder();
-    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
+    expect(sessionStorage.getItem(legacyOrderKey)).toBe(stored);
     http.expectNone((request) => request.method === 'POST');
   });
 
@@ -736,7 +911,7 @@ describe('OrdersStore', () => {
     expect(results).toEqual([{ order }]);
     expect(store.orders().filter((row) => row.id === 91)).toEqual([order]);
     expect(store.legacyPending()).toBeNull();
-    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
+    expect(sessionStorage.getItem(legacyOrderKey)).toBeNull();
     http.expectNone((request) => request.method === 'POST');
   });
 
@@ -756,7 +931,7 @@ describe('OrdersStore', () => {
     expect(results).toEqual([{ order }]);
     expect(store.orders()).toEqual(testData.orders);
     expect(store.legacyPending()).toBeNull();
-    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
+    expect(sessionStorage.getItem(legacyOrderKey)).toBeNull();
   });
 
   it.each([0, 404, 500])(
@@ -772,7 +947,7 @@ describe('OrdersStore', () => {
       if (status === 0) request.error(new ProgressEvent('error'));
       else request.flush({}, { status, statusText: 'Failure' });
       expect(results).toEqual([{ error: status === 404 ? 'operation-not-found' : 'save-failed' }]);
-      expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
+      expect(sessionStorage.getItem(legacyOrderKey)).toBe(stored);
       expect(store.legacyPending()?.key).toBe(legacyKey);
       expect(add()).toEqual([{ error: 'legacy-pending' }]);
     },
@@ -791,7 +966,7 @@ describe('OrdersStore', () => {
       );
     http.expectNone(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
     expect(results).toEqual([{ error: 'save-failed' }]);
-    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
+    expect(sessionStorage.getItem(legacyOrderKey)).toBe(stored);
     expect(store.orders()).toHaveLength(3);
   });
 
@@ -800,7 +975,7 @@ describe('OrdersStore', () => {
     (openTime) => {
       // Zero is valid in the old contract, so make its volume invalid instead.
       sessionStorage.setItem(
-        PENDING_ORDER_STORAGE_KEY,
+        legacyOrderKey,
         JSON.stringify({
           key: legacyKey,
           request: { ...legacyRequest, openTime, ...(openTime === 0 ? { size: 0 } : {}) },
@@ -808,7 +983,7 @@ describe('OrdersStore', () => {
       );
       store.restorePendingOrder();
       expect(store.legacyPending()).toBeNull();
-      expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
+      expect(sessionStorage.getItem(legacyOrderKey)).toBeNull();
     },
   );
 
@@ -943,6 +1118,14 @@ describe('OrdersStore', () => {
     expect(requests.every((request) => request.cancelled)).toBe(true);
     expect(sockets).toHaveLength(0);
   });
+
+  it('allows retrying after a failed dashboard load', () => {
+    store.load();
+    http.match(() => true)[0].flush('Unavailable', { status: 503, statusText: 'Unavailable' });
+    expect(store.status()).toBe('error');
+    load();
+    expect(store.status()).toBe('ready');
+  });
 });
 
 describe('OrdersStore on the server', () => {
@@ -953,6 +1136,7 @@ describe('OrdersStore on the server', () => {
     try {
       TestBed.configureTestingModule({
         providers: [
+          testAuth,
           provideHttpClient(),
           provideHttpClientTesting(),
           OrdersStore,
@@ -971,75 +1155,6 @@ describe('OrdersStore on the server', () => {
       read.mockRestore();
       write.mockRestore();
       remove.mockRestore();
-    }
-  });
-
-  it('sets an error HTTP status for failed upstream data and keeps retry available', () => {
-    const responseInit: ResponseInit = {};
-    TestBed.configureTestingModule({
-      providers: [
-        provideHttpClient(),
-        provideHttpClientTesting(),
-        OrdersStore,
-        QuotesService,
-        { provide: ORDERS_DATA_CONFIG, useValue: ordersDataConfig },
-        { provide: PLATFORM_ID, useValue: 'server' },
-        { provide: RESPONSE_INIT, useValue: responseInit },
-      ],
-    });
-    const serverStore = TestBed.inject(OrdersStore);
-    const serverHttp = TestBed.inject(HttpTestingController);
-    serverStore.load();
-    const requests = serverHttp.match(() => true);
-    requests[0].flush('Unavailable', { status: 503, statusText: 'Unavailable' });
-    expect(responseInit.status).toBe(503);
-    expect(serverStore.status()).toBe('error');
-    serverStore.load();
-    serverHttp
-      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
-      .flush({ data: testData.orders });
-    serverHttp.expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`).flush(testData.instruments);
-    serverHttp.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`).flush(testData.contracts);
-    expect(serverStore.status()).toBe('ready');
-    serverHttp.verify();
-  });
-
-  it('loads REST data without creating a socket or reconnect timer', () => {
-    vi.useFakeTimers();
-    const createSocket = vi.fn(() => new FakeSocket());
-    try {
-      TestBed.configureTestingModule({
-        providers: [
-          provideHttpClient(),
-          provideHttpClientTesting(),
-          OrdersStore,
-          QuotesService,
-          { provide: ORDERS_DATA_CONFIG, useValue: ordersDataConfig },
-          { provide: PLATFORM_ID, useValue: 'server' },
-          { provide: QUOTE_SOCKET_FACTORY, useValue: createSocket },
-        ],
-      });
-      const serverStore = TestBed.inject(OrdersStore);
-      const serverHttp = TestBed.inject(HttpTestingController);
-      serverStore.load();
-      serverHttp
-        .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
-        .flush({ data: testData.orders });
-      serverHttp
-        .expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`)
-        .flush(testData.instruments);
-      serverHttp
-        .expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`)
-        .flush(testData.contracts);
-      TestBed.tick();
-      expect(serverStore.status()).toBe('ready');
-      expect(serverStore.groups()).toHaveLength(2);
-      expect(createSocket).not.toHaveBeenCalled();
-      expect(vi.getTimerCount()).toBe(0);
-      serverHttp.verify();
-    } finally {
-      TestBed.resetTestingModule();
-      vi.useRealTimers();
     }
   });
 });

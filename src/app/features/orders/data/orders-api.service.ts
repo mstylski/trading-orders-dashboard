@@ -1,9 +1,11 @@
-import { HttpClient } from '@angular/common/http';
-import { inject, Injectable } from '@angular/core';
-import { forkJoin, map, Observable, timeout } from 'rxjs';
+import { isPlatformServer } from '@angular/common';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { inject, Injectable, makeStateKey, PLATFORM_ID, TransferState } from '@angular/core';
+import { forkJoin, map, Observable, of, tap, throwError, timeout } from 'rxjs';
 import { ClosedOrder, CreateOrderRequest, Order, OrdersData } from '../models/order.models';
 import {
   InvalidPayloadError,
+  type ApiResource,
   isContract,
   isClosedOrder,
   isInstrument,
@@ -11,12 +13,18 @@ import {
   validateList,
 } from './order.guards';
 import { isRecord } from '../../../shared/util/type-guards';
+import { privateOrdersStateName } from '../../../core/auth-session';
 import { ORDERS_DATA_CONFIG } from './orders-data.config';
+
+type OrdersSnapshot = { orders: Order[] } | { error: ApiResource | 'network' | 'unavailable' };
+export const ordersStateKey = makeStateKey<OrdersSnapshot | null>(privateOrdersStateName);
 
 @Injectable({ providedIn: 'root' })
 export class OrdersApiService {
   private readonly http = inject(HttpClient);
   private readonly baseUrl = inject(ORDERS_DATA_CONFIG).apiBaseUrl.replace(/\/$/, '');
+  private readonly server = isPlatformServer(inject(PLATFORM_ID));
+  private readonly transfer = inject(TransferState);
 
   close(orderId: number, closePrice: number, key: string): Observable<ClosedOrder> {
     return this.http
@@ -65,11 +73,11 @@ export class OrdersApiService {
       );
   }
 
-  loadOrders(fresh = false): Observable<Order[]> {
+  loadOrders(): Observable<Order[]> {
     return this.http
       .get<unknown>(`${this.baseUrl}/orders?status=open`, {
         timeout: 5_000,
-        transferCache: fresh ? false : undefined,
+        transferCache: false,
       })
       .pipe(
         map((response) =>
@@ -116,9 +124,20 @@ export class OrdersApiService {
   }
 
   load(): Observable<OrdersData> {
-    const requestOptions = { timeout: 5_000 };
-    return forkJoin({
-      orders: this.loadOrders(),
+    const snapshot = this.server ? null : this.transfer.get(ordersStateKey, null);
+    if (snapshot) {
+      this.transfer.remove(ordersStateKey);
+      if ('error' in snapshot) {
+        return throwError(() => {
+          if (snapshot.error === 'network') return new HttpErrorResponse({ status: 0 });
+          if (snapshot.error === 'unavailable') return new Error('Orders dashboard unavailable');
+          return new InvalidPayloadError(snapshot.error);
+        });
+      }
+    }
+    const requestOptions = { timeout: 5_000, credentials: 'omit' } as const;
+    const load = forkJoin({
+      orders: snapshot ? of(snapshot.orders) : this.loadOrders(),
       instruments: this.http.get<unknown>(`${this.baseUrl}/instruments`, requestOptions),
       contracts: this.http.get<unknown>(`${this.baseUrl}/contract-types`, requestOptions),
     }).pipe(
@@ -138,6 +157,33 @@ export class OrdersApiService {
           'contracts',
         ),
       })),
+    );
+    if (!this.server) return load;
+
+    return load.pipe(
+      tap({
+        next: ({ orders }) => {
+          const dto = orders.map(({ id, symbol, side, size, openPrice, openTime, swap }) => ({
+            id,
+            symbol,
+            side,
+            size,
+            openPrice,
+            openTime,
+            swap,
+          }));
+          this.transfer.set(ordersStateKey, { orders: dto });
+        },
+        error: (error: unknown) => {
+          const code =
+            error instanceof InvalidPayloadError
+              ? error.resource
+              : error instanceof HttpErrorResponse && error.status === 0
+                ? 'network'
+                : 'unavailable';
+          this.transfer.set(ordersStateKey, { error: code });
+        },
+      }),
     );
   }
 }

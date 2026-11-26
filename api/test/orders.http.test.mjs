@@ -1,3 +1,4 @@
+import { signIn } from './support/auth.mjs';
 import 'reflect-metadata';
 import 'dotenv/config';
 import assert from 'node:assert/strict';
@@ -7,10 +8,9 @@ import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { NestFactory } from '@nestjs/core';
 import { ApiErrorCode } from '../../dist/api/contracts/api-error-code.js';
 import { createPrismaClient } from '../../dist/api/prisma/client.js';
-import { AppModule } from '../../dist/api/src/app.module.js';
+import { createApi } from '../../dist/api/src/create-api.js';
 import { assertLocalTestDatabase } from './support/database-safety.mjs';
 
 function fixture(name) {
@@ -24,6 +24,7 @@ const contractTypes = fixture('contract-types.json');
 describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directory: dist/api)', () => {
   let app;
   let baseUrl;
+  let session;
   const originalCwd = process.cwd();
   const originalDatabaseUrl = process.env['DATABASE_URL'];
 
@@ -33,15 +34,21 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       process.env['DATABASE_URL'] = databaseUrl.href;
       // Starting outside the project root guards against paths based on process.cwd().
       process.chdir(fileURLToPath(new URL('../../dist/api/', import.meta.url)));
-      app = await NestFactory.create(AppModule, { logger: false, abortOnError: false });
+      app = await createApi({ logger: false, abortOnError: false });
       await app.listen(0, '127.0.0.1');
       baseUrl = await app.getUrl();
+      session = await signIn(baseUrl);
     },
     { timeout: 10000 },
   );
 
   after(async () => {
     try {
+      if (session)
+        await globalThis.fetch(baseUrl + '/auth/logout', {
+          method: 'POST',
+          headers: session.headers,
+        });
       await app?.close();
     } finally {
       process.chdir(originalCwd);
@@ -52,6 +59,7 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
 
   async function get(path, expectedStatus = 200) {
     const response = await globalThis.fetch(`${baseUrl}${path}`, {
+      headers: session.headers,
       signal: globalThis.AbortSignal.timeout(5000),
     });
     assert.equal(response.status, expectedStatus);
@@ -63,6 +71,7 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
     const response = await globalThis.fetch(`${baseUrl}/orders`, {
       method: 'POST',
       headers: {
+        ...session.headers,
         'content-type': 'application/json',
         ...(key === null ? {} : { 'idempotency-key': key }),
       },
@@ -181,11 +190,17 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       const oldHash = createHash('sha256').update(JSON.stringify(oldInput)).digest('hex');
       const originalBody = await prisma.$transaction(async (tx) => {
         const order = await tx.order.create({
-          data: { ...oldInput, openTime: new Date(oldInput.openTime), swap: 0 },
+          data: {
+            userId: session.user.id,
+            ...oldInput,
+            openTime: new Date(oldInput.openTime),
+            swap: 0,
+          },
         });
         const body = { data: { ...oldInput, id: Number(order.id), swap: 0 } };
         await tx.orderCreation.create({
           data: {
+            userId: session.user.id,
             scope: 'POST /orders',
             key,
             requestHash: oldHash,
@@ -207,7 +222,7 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       assert.equal(await prisma.order.count({ where: { symbol: input.symbol } }), 1);
       assert.equal(await prisma.orderCreation.count({ where: { key } }), 1);
       const saved = await prisma.orderCreation.findUniqueOrThrow({
-        where: { scope_key: { scope: 'POST /orders', key } },
+        where: { userId_scope_key: { userId: session.user.id, scope: 'POST /orders', key } },
       });
       assert.equal(saved.requestHash, oldHash);
       assert.deepEqual(saved.responseBody, originalBody);
@@ -237,7 +252,7 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       // Consume/discard the successful response without using it to retry.
       await post(input, 201, key);
       const saved = await prisma.orderCreation.findUniqueOrThrow({
-        where: { scope_key: { scope: 'POST /orders', key } },
+        where: { userId_scope_key: { userId: session.user.id, scope: 'POST /orders', key } },
       });
       assert.match(saved.requestHash, /^[0-9a-f]{64}$/);
       assert.equal(
@@ -254,7 +269,7 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       // A later order change must not alter the saved creation response.
       await prisma.order.update({ where: { id: saved.orderId }, data: { swap: 10 } });
       await app.close();
-      app = await NestFactory.create(AppModule, { logger: false, abortOnError: false });
+      app = await createApi({ logger: false, abortOnError: false });
       await app.listen(0, '127.0.0.1');
       baseUrl = await app.getUrl();
       // Reordered JSON and UUID hex casing describe the same operation.
@@ -502,8 +517,8 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
       // Use SQL so NUMERIC and TIMESTAMPTZ values never pass through Number/Date
       // before PostgreSQL stores them, including the precision regression cases.
       await prisma.$executeRaw`
-        INSERT INTO orders (id, symbol, side, size, open_price, open_time, swap)
-        VALUES (${row.id}, ${row.symbol}, ${row.side}, ${row.size}::numeric,
+        INSERT INTO orders (user_id, id, symbol, side, size, open_price, open_time, swap)
+        VALUES (${session.user.id}, ${row.id}, ${row.symbol}, ${row.side}, ${row.size}::numeric,
                 ${row.openPrice}::numeric, ${row.openTime}::timestamptz, ${row.swap}::numeric)
       `;
       created = true;

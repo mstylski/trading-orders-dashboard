@@ -9,9 +9,25 @@ export const DATABASE_TIMEOUTS = {
   statement_timeout: 2_000,
 } as const;
 
-export function createPrismaClient() {
-  const connectionString = process.env['DATABASE_URL'];
+export function createPrismaClient(connectionString = process.env['DATABASE_URL']) {
   if (!connectionString) throw new Error('Set DATABASE_URL in the local, ignored .env file.');
+  const url = URL.parse(connectionString);
+  if (
+    !url ||
+    !['postgres:', 'postgresql:'].includes(url.protocol) ||
+    !(url.hostname || url.searchParams.get('host')) ||
+    url.pathname.length <= 1 ||
+    url.hash
+  ) {
+    throw new Error('DATABASE_URL must be a PostgreSQL URL with a host and database name.');
+  }
+  try {
+    decodeURIComponent(url.username);
+    decodeURIComponent(url.password);
+    decodeURIComponent(url.pathname);
+  } catch {
+    throw new Error('DATABASE_URL contains invalid URL encoding.');
+  }
   return new PrismaClient({
     adapter: new PrismaPg({
       connectionString,

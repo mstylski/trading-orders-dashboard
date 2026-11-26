@@ -1,3 +1,19 @@
+import { NEVER, of } from 'rxjs';
+import { AuthService } from '../../../core/auth.service';
+import { pendingOrderKey, pendingClosuresKey } from '../state/pending-storage';
+export const testAuth = {
+  provide: AuthService,
+  useValue: {
+    changes: NEVER,
+    generation: 0,
+    isCurrent: (generation: number) => generation === 0,
+    initialize: () => of(undefined),
+    csrf: () => of('test-token'),
+    user: () => ({ id: 1, login: 'demo-a' }),
+  },
+};
+export const PENDING_ORDER_STORAGE_KEY = pendingOrderKey(1);
+export const PENDING_CLOSURES_STORAGE_KEY = pendingClosuresKey(1);
 import { QuoteSocket } from '../data/quote-socket';
 import { applyQuotes, prepareOrderGroups } from '../domain/orders';
 import {

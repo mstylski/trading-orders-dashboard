@@ -1,6 +1,14 @@
-# PostgreSQL — SQL setup and Prisma integration
+# PostgreSQL setup and SQL checks
 
-This guide covers the standalone `trading_orders` database initialized from SQL for queries and constraint tests. NestJS reads orders, instruments and contract types from the Prisma-managed `trading_orders_prisma_dev` database and persists order creation and closure there. HTTP and browser integration tests use a dedicated `trading_orders_test` database. [Prisma setup and testing](../api/prisma/README.md)
+The repository uses three PostgreSQL databases. They can share one PostgreSQL server.
+
+| Database                    | Purpose                                                 | Setup                                                                                                                  |
+| --------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `trading_orders`            | Standalone SQL queries and constraint tests             | Apply `db/init/01-schema.sql` and `db/init/02-seed.sql`. Docker Compose applies them automatically on an empty volume. |
+| `trading_orders_prisma_dev` | Dashboard orders, reference data, accounts and sessions | Create the database, set `DATABASE_URL` and apply the Prisma migrations.                                               |
+| `trading_orders_test`       | HTTP API and browser integration tests                  | Set `TEST_DATABASE_URL` and run `npm run db:test:setup`.                                                               |
+
+Run the commands in this guide from the repository root. In PowerShell, use `npm.cmd` if the execution policy blocks `npm.ps1`. [Prisma setup and testing](../api/prisma/README.md)
 
 ## Start with Docker Compose
 
@@ -15,19 +23,21 @@ npm run test:db -- --docker
 docker compose exec postgres psql -X -U trading -d trading_orders
 ```
 
-Connection settings: host `127.0.0.1`, port `5432`, database `trading_orders`, user `trading`, and the password supplied above. The Compose setup is for local development and the port is bound only to the loopback interface. If port 5432 is occupied, set `POSTGRES_PORT` before starting Compose (for example, `$env:POSTGRES_PORT = '5433'` in PowerShell). For a shared or deployed environment, use its secret management mechanism and separate credentials. Changing `POSTGRES_PASSWORD` does not rotate the password in an already initialized database.
+Connect to `127.0.0.1:5432` as `trading` using the password supplied above and database `trading_orders`. Compose binds the host port to loopback. If port 5432 is occupied, set `POSTGRES_PORT` before starting Compose. For example, set `$env:POSTGRES_PORT = '5433'` in PowerShell and use port 5433 in any host-side connection settings, including the Prisma URLs if they target this server. The image uses `POSTGRES_PASSWORD` when initializing an empty volume. To change an existing role password, use PostgreSQL's `\password` command from `psql` and update the corresponding connection settings.
 
 The healthcheck uses `pg_isready -h 127.0.0.1` to check TCP readiness. The temporary initialization server only accepts Unix socket connections, so it cannot satisfy this healthcheck before the schema and seed scripts finish.
 
-The named volume `postgres_data` preserves data across `docker compose stop` and `docker compose down`. Start again with `docker compose up -d --wait`. The image runs `init/01-schema.sql` followed by `init/02-seed.sql` only when its data directory is empty. Editing those files does not modify an existing database; they are initial setup scripts, not repeatable migrations. See the [official image documentation](https://hub.docker.com/_/postgres) for initialization and the PostgreSQL 18 volume layout.
+The named volume `postgres_data` preserves data across `docker compose stop` and `docker compose down`. Start again with `docker compose up -d --wait`. The image runs `db/init/01-schema.sql` followed by `db/init/02-seed.sql` once per empty volume. To test changes to those scripts, use a fresh volume as described below. [Official PostgreSQL image documentation](https://hub.docker.com/_/postgres)
 
 ## Prisma migrations
 
-Create an empty `trading_orders_prisma_dev` for the API and point `DATABASE_URL` to it in the root `.env`. Compose's `trading_orders` uses the schema and data in `db/init`. Both databases can share the same PostgreSQL server. [Prisma setup](../api/prisma/README.md#create-a-separate-database)
+Create an empty `trading_orders_prisma_dev` for the API and point `DATABASE_URL` to it in the root `.env`. Use `npm run db:migrate` to apply the committed migrations. [Prisma setup](../api/prisma/README.md#create-a-separate-database)
 
-For an existing Prisma database, run `npm run db:migrate` to apply pending migrations and retain existing orders. Migration `20261120000100_order_closures` adds `order_closures`, which records at most one full-volume closure per order, and `order_closure_operations`, which records successful closure responses by idempotency key. Existing orders are open until they have a closure record. Use `npm run db:seed` when you intend to replace the database contents with the fixture snapshot. It removes added orders, saved closures and their operation history. [Migration and seed commands](../api/prisma/README.md#generate-migrate-and-seed)
+Migration `20261123000100_order_ownership_and_sessions` adds `users` and `sessions`, assigns existing orders and their history to `demo-a`, and scopes idempotency records by account. After applying the migration to an existing Prisma database, run `npm run db:users` to set the demo passwords from `DEMO_A_PASSWORD` and `DEMO_B_PASSWORD` and preserve trading history. The command revokes both demo accounts' existing sessions.
 
-The dashboard reads open orders from the Prisma database. Queries for saved closing prices and times use `order_closures`, which is part of the Prisma schema. [API behavior and SQL for inspecting order status](../api/prisma/README.md#inspecting-the-orders-sql-and-plan)
+Use `npm run db:seed` when you intend to restore the fixture snapshot. It replaces orders and reference data, clears the associated closures and operation history, and assigns the 213 fixture orders to `demo-a`. [Migration and seed commands](../api/prisma/README.md#generate-migrate-and-seed)
+
+An order is open until it has a row in `order_closures`. That row stores the saved closing price and time. Apply both owner and status filters when inspecting the orders shown on the dashboard. [Prisma order query](../api/prisma/README.md#inspecting-the-orders-sql-and-plan)
 
 ## Checking first-time initialization
 
@@ -71,12 +81,12 @@ erDiagram
     }
 ```
 
-- Natural keys preserve fixture identifiers: `contractType` becomes `contract_type`, `symbol` identifies an instrument, and `id` identifies an order.
-- `orders.symbol` references `instruments.symbol`; `instruments.contract_type` references `contract_types.contract_type`. Updates and deletes of referenced keys are restricted.
-- All fields are required. `side` allows only `BUY` and `SELL`; contract size, order size and opening price must be positive and finite. Swap can be negative, zero or positive, and must be finite. Foreign key columns have indexes.
+- The schema preserves fixture identifiers. `contractType` becomes `contract_type`, `symbol` identifies an instrument, and `id` identifies an order.
+- `orders.symbol` references `instruments.symbol`. `instruments.contract_type` references `contract_types.contract_type`. Updates and deletes of referenced keys are restricted. Foreign key columns have indexes.
+- All fields are required. `side` allows only `BUY` and `SELL`. Contract size, order size and opening price must be positive and finite. Swap can be negative, zero or positive, and must be finite.
 - `numeric` keeps decimal values exactly, including small swaps such as `-0.00000026`. No fixed scale rounds the fixture values.
 - JSON `openTime` is Unix time in milliseconds. The seed stores the same instant as `timestamptz` with explicit UTC offsets. To return milliseconds later, use `(extract(epoch FROM open_time) * 1000)::bigint`.
-- The seed is a snapshot of all three fixtures: **6 contract types, 108 instruments, 213 open orders**. SQL column names use snake case. All three JSON files in `api/data` are also used by the Prisma seed and data verification, including `instruments.json` and `contract-types.json` whose endpoints read PostgreSQL.
+- The seed contains **6 contract types, 108 instruments and 213 open orders**. The Prisma seed and verification also use the three JSON fixtures in `api/data`.
 
 ## JOIN, grouping and constraints
 
@@ -111,25 +121,25 @@ npm run test:db -- --docker
 
 This command runs `verify.sql`, then compares every database record with all three tracked `api/data/*.json` fixtures using `db/tests/check-fixtures.mjs`. No interactive `psql` session is needed. To run only the fixture comparison, use `npm run test:db:fixtures -- --docker`.
 
-For a native PostgreSQL server, put `psql` on `PATH` (Windows `psql.exe` works too), or set `PSQL` to its full executable path. Configure the connection through `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and optionally `PGDATABASE`. Defaults are `127.0.0.1`, `5432`, `trading` and `trading_orders`; the password has no default and can also come from libpq's password file. For example, in PowerShell:
+For a native PostgreSQL server, put `psql` on `PATH` or set `PSQL` to its full executable path. The test runner uses `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`, which default to `127.0.0.1`, `5432`, `trading` and `trading_orders`, respectively. Supply the password through `PGPASSWORD` or libpq's password file. The examples use `<local-postgres-password>` as a placeholder for your local password.
 
 ```powershell
 $env:PSQL = 'C:\path\to\pgsql\bin\psql.exe'
 $env:PGHOST = '127.0.0.1'
 $env:PGPORT = '5432'
 $env:PGUSER = 'trading'
-$env:PGPASSWORD = 'trading_local'
+$env:PGPASSWORD = '<local-postgres-password>'
 $env:PGDATABASE = 'trading_orders'
 npm run test:db
 ```
 
-On Linux/macOS, an equivalent invocation is `PGPASSWORD=trading_local npm run test:db` with `psql` on `PATH`. The Docker option runs the client inside the Compose service using its configured `trading` user and `trading_orders` database; it does not need a host `psql` installation or host connection variables.
+On Linux/macOS, an equivalent invocation is `PGPASSWORD='<local-postgres-password>' npm run test:db` with `psql` on `PATH`. The Docker option runs the client inside the Compose service using its configured `trading` user and `trading_orders` database; it does not need a host `psql` installation or host connection variables.
 
 `verify.sql` checks seed/JOIN counts and **39 expected rejections**: both missing foreign keys, deletion and updates of referenced keys, zero order size, invalid side, negative opening price, infinite opening time, duplicate/zero/negative order IDs, zero and negative contract sizes, empty and whitespace-only instrument symbols, `NaN` and both infinities in every numeric column, and `NULL` in all 11 required columns across the three tables. Each case catches its expected SQLSTATE (`23503`, `23001`, `23514`, `23505`, or `23502`); a different error fails the command. Expected rejections print `PASS` notices. Unexpected acceptance raises an exception and makes the command exit with an error. All constraint checks run in a transaction that is rolled back.
 
 The read-only fixture comparison checks all fields, including swaps and timestamps converted back to Unix milliseconds. Numeric JSON tokens are compared as exact decimal values without rounding through JavaScript `number`. Any difference, SQL error, connection error or missing executable gives a nonzero exit status. These tests use the existing initialized database and never reset or reseed it.
 
-For HTTP and browser tests, set `TEST_DATABASE_URL` to `trading_orders_test` on a loopback host (`localhost`, `127.0.0.1` or `::1`). Run `npm run db:generate` and `npm run db:test:setup` to create, migrate and seed that database before the first run. Use `npm run test:api` or `npm run test:e2e` one at a time and verify cleanup with `npm run db:test:verify`. Test setup replaces the test snapshot, so run it separately from the suites. [Dedicated integration database setup](../api/prisma/README.md#dedicated-integration-database)
+For HTTP and browser tests, set `TEST_DATABASE_URL` to `trading_orders_test` on a loopback host (`localhost`, `127.0.0.1` or `[::1]` in the URL). Set `DEMO_A_PASSWORD` and `DEMO_B_PASSWORD`, then run `npm run db:generate` and `npm run db:test:setup` to create, migrate and restore the test snapshot. Run `npm run test:api` and `npm run test:e2e` one at a time, then run `npm run db:test:verify` to check the fixture state. [Dedicated integration database setup](../api/prisma/README.md#dedicated-integration-database)
 
 To see the raw foreign key error yourself, execute these statements interactively, then roll back:
 
@@ -145,46 +155,47 @@ ROLLBACK;
 
 PostgreSQL 18.6 can run directly from the Windows binaries in the [EDB ZIP distribution linked by PostgreSQL](https://www.postgresql.org/download/windows/), without a Windows service. Store the runtime and local data in the ignored `tmp/postgresql` directory. Download the ZIP from [EDB](https://www.enterprisedb.com/download-postgresql-binaries) and extract its `pgsql` folder there (the server needs `bin`, `lib`, and `share`).
 
-For a **new** data directory, run from the repository root in PowerShell:
+For a new data directory, initialize the cluster in PowerShell. Replace `<local-postgres-password>` with your local password.
 
 ```powershell
 $pgBin = Join-Path (Get-Location) 'tmp/postgresql/pgsql/bin'
-$env:PGPASSWORD = 'trading_local'
-Set-Content tmp/postgresql/password.txt 'trading_local' -Encoding ascii
-& "$pgBin/initdb.exe" -D tmp/postgresql/data -U trading --pwfile=tmp/postgresql/password.txt --auth=scram-sha-256 --encoding=UTF8 --locale=C
-# Continue only if initdb succeeded.
+$env:PGPASSWORD = '<local-postgres-password>'
+$passwordFile = Join-Path (Get-Location) 'tmp/postgresql/password.txt'
+[System.IO.File]::WriteAllText($passwordFile, $env:PGPASSWORD)
+& "$pgBin/initdb.exe" -D tmp/postgresql/data -U trading "--pwfile=$passwordFile" --auth=scram-sha-256 --encoding=UTF8 --locale=C
+$initExitCode = $LASTEXITCODE
+Remove-Item -LiteralPath $passwordFile
+if ($initExitCode -ne 0) { throw 'PostgreSQL initialization failed.' }
 Add-Content tmp/postgresql/data/postgresql.conf "`nlisten_addresses = '127.0.0.1'`nport = 5432`ntimezone = 'UTC'"
-Remove-Item tmp/postgresql/password.txt
 & "$pgBin/pg_ctl.exe" -D tmp/postgresql/data -l tmp/postgresql/server.log -w start
+```
+
+To run the standalone SQL examples and tests, create `trading_orders` and load both SQL scripts in the same terminal.
+
+```powershell
 & "$pgBin/createdb.exe" -h 127.0.0.1 -U trading trading_orders
 & "$pgBin/psql.exe" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U trading -d trading_orders -f db/init/01-schema.sql
 & "$pgBin/psql.exe" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U trading -d trading_orders -f db/init/02-seed.sql
 ```
 
-For an **existing initialized** local database, skip initialization, database creation and seed loading. To start it after a restart:
+To start the existing portable cluster after restarting Windows, set `DATABASE_URL` in `.env` and run the following command.
 
 ```powershell
-$pgBin = Join-Path (Get-Location) 'tmp/postgresql/pgsql/bin'
-$env:PGPASSWORD = 'trading_local'
-& "$pgBin/pg_ctl.exe" -D tmp/postgresql/data -l tmp/postgresql/server.log -w start
+npm.cmd run db:start
 ```
 
-The portable server does not start automatically with Windows or `npm run start:api`. Its listening port must match `DATABASE_URL` in the root `.env`. If that URL uses `127.0.0.1:5433`, start the existing cluster with an explicit port override:
-
-```powershell
-& "$pgBin/pg_ctl.exe" -D tmp/postgresql/data -l tmp/postgresql/server.log -o '-p 5433' -w start
-```
-
-The override applies to that server run. Start PostgreSQL before the API and use the listening port in both `DATABASE_URL` and `TEST_DATABASE_URL`. Apply pending Prisma migrations with `npm run db:migrate` using `DATABASE_URL` for `trading_orders_prisma_dev`. [Prisma setup](../api/prisma/README.md#create-a-separate-database)
+`db:start` looks for the existing cluster in `tmp/postgresql/data` and PostgreSQL executables in `tmp/postgresql/pgsql/bin`. It takes the port from `DATABASE_URL` and checks readiness on `127.0.0.1`. If PostgreSQL is already accepting connections on that address and port, the script exits successfully. If startup fails, check `tmp/postgresql/native-<port>.log`. Start PostgreSQL before the API. Set `TEST_DATABASE_URL` to the actual test instance and port. [Prisma setup](../api/prisma/README.md#create-a-separate-database)
 
 Run the same automated verification, inspect the queries and open an interactive session:
 
 ```powershell
+$pgBin = Join-Path (Get-Location) 'tmp/postgresql/pgsql/bin'
 $env:PSQL = Join-Path $pgBin 'psql.exe'
-$env:PGPORT = '5432' # Use '5433' if the server was started with the port override above.
-npm run test:db
+$env:PGPORT = '5432' # Use the port of the PostgreSQL instance you want to verify.
+$env:PGPASSWORD = '<local-postgres-password>' # Use your local PostgreSQL password.
+npm.cmd run test:db
 & "$pgBin/psql.exe" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p $env:PGPORT -U trading -d trading_orders -f db/queries.sql
 & "$pgBin/psql.exe" -X -h 127.0.0.1 -p $env:PGPORT -U trading -d trading_orders
 ```
 
-Stop the portable server with `& "$pgBin/pg_ctl.exe" -D tmp/postgresql/data -m fast -w stop`. The portable server and Compose cannot both use host port 5432 at once; stop one first or give Compose another port.
+Stop the portable server with `& "$pgBin/pg_ctl.exe" -D tmp/postgresql/data -m fast -w stop`. To run both servers at once, give Compose and the portable server different host ports.

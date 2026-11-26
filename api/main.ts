@@ -1,12 +1,13 @@
 import 'reflect-metadata';
-import { NestFactory } from '@nestjs/core';
-import { AppModule } from './src/app.module';
+import { createApi } from './src/create-api';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  const app = await createApi({ abortOnError: false });
   app.enableShutdownHooks();
-  app.enableCors();
   await app.listen(Number(process.env['API_PORT'] ?? 3000));
 }
 
-void bootstrap();
+void bootstrap().catch(() => {
+  console.error('API startup failed.');
+  process.exitCode = 1;
+});

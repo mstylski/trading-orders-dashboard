@@ -1,7 +1,8 @@
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { TransferState } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { OrdersApiService } from './orders-api.service';
+import { OrdersApiService, ordersStateKey } from './orders-api.service';
 import { ORDERS_DATA_CONFIG, ordersDataConfig } from './orders-data.config';
 import { testData } from '../testing/fixtures';
 import { OrdersData } from '../models/order.models';
@@ -33,18 +34,47 @@ describe('OrdersApiService', () => {
     const instrumentsRequest = http.expectOne(`${ordersDataConfig.apiBaseUrl}/instruments`);
     const contractsRequest = http.expectOne(`${ordersDataConfig.apiBaseUrl}/contract-types`);
     const ordersRequest = http.expectOne({ method: 'GET', url: openOrdersUrl });
-    expect(ordersRequest.request.transferCache).toBeUndefined();
+    expect(ordersRequest.request.transferCache).toBe(false);
     ordersRequest.flush(orders as object);
     http.expectNone(closedOrdersUrl);
     if (!instrumentsRequest.cancelled) instrumentsRequest.flush(instruments as object);
     if (!contractsRequest.cancelled) contractsRequest.flush(contracts as object);
   }
 
-  it('loads open orders with Transfer Cache enabled for the initial dashboard', () => {
+  it('loads private open orders outside HTTP Transfer Cache', () => {
     let result: OrdersData | undefined;
     api.load().subscribe((value) => (result = value));
     flush();
     expect(result).toEqual(testData);
+  });
+
+  it('consumes the initial private orders only once and still uses HTTP for dictionaries', () => {
+    const transfer = TestBed.inject(TransferState);
+    transfer.set(ordersStateKey, { orders: [] });
+    const result = vi.fn();
+    api.load().subscribe(result);
+    http.expectNone(openOrdersUrl);
+    http.expectOne('/api/instruments').flush(testData.instruments);
+    http.expectOne('/api/contract-types').flush(testData.contracts);
+    expect(result).toHaveBeenCalledWith({ ...testData, orders: [] });
+    expect(transfer.hasKey(ordersStateKey)).toBe(false);
+
+    api.load().subscribe(result);
+    flush();
+    expect(result).toHaveBeenLastCalledWith(testData);
+  });
+
+  it('restores an SSR load error and makes normal requests on retry', () => {
+    TestBed.inject(TransferState).set(ordersStateKey, { error: 'orders' });
+    const error = vi.fn();
+    api.load().subscribe({ error });
+    http.expectNone(() => true);
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ resource: 'orders' }));
+
+    const result = vi.fn();
+    api.load().subscribe(result);
+    flush();
+    expect(result).toHaveBeenCalledWith(testData);
   });
 
   it('posts and resolves closures with distinct response status and without transfer caching the operation', () => {
@@ -83,7 +113,7 @@ describe('OrdersApiService', () => {
 
   it('refreshes open orders with one GET outside Transfer Cache', () => {
     const next = vi.fn();
-    api.loadOrders(true).subscribe(next);
+    api.loadOrders().subscribe(next);
     const openRequest = http.expectOne({ method: 'GET', url: openOrdersUrl });
     expect(openRequest.request.transferCache).toBe(false);
     openRequest.flush({ data: testData.orders });

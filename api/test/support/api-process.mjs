@@ -2,10 +2,9 @@
 // and pending connection attempts do not keep the application alive.
 import 'reflect-metadata';
 import process from 'node:process';
-import { NestFactory } from '@nestjs/core';
-import { AppModule } from '../../../dist/api/src/app.module.js';
+import { createApi } from '../../../dist/api/src/create-api.js';
 
-const app = await NestFactory.create(AppModule, { logger: false, abortOnError: false });
+const app = await createApi({ logger: false, abortOnError: false });
 await app.listen(0, '127.0.0.1');
 process.send({ type: 'ready', baseUrl: await app.getUrl() });
 

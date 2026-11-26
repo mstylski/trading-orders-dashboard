@@ -1,253 +1,242 @@
-<div class="app-shell">
-  <header class="topbar">
-    <a class="brand" href="./" aria-label="Trading Desk — strona główna">
-      <span class="brand-mark" aria-hidden="true"
-        ><svg viewBox="0 0 24 24" width="22" height="22">
-          <path class="brand-mark-path" d="M5 17V10m7 7V5m7 12v-7" /></svg
-      ></span>
-      <span>Trading<span class="brand-light">Desk</span></span>
-    </a>
-    <app-theme-switcher />
-  </header>
-  <main class="page-main" id="main-content">
-    <div class="page-heading">
-      <div>
-        <p class="eyebrow">PANEL TRANSAKCYJNY</p>
-        <h1 class="page-title">Otwarte zlecenia</h1>
-        <p class="subtitle">Twoje pozycje i bieżące wyniki w jednym miejscu.</p>
-      </div>
-      <button
-        #addButton
-        data-testid="add-order"
-        class="button primary add-button"
-        type="button"
-        [disabled]="store.status() !== 'ready' || !store.symbols().length"
-        [attr.aria-expanded]="formOpen()"
-        aria-controls="new-order-panel"
-        (click)="openForm()"
-      >
-        <span class="add-button-icon" aria-hidden="true">+</span> Dodaj zlecenie
-      </button>
+<main class="page-main" id="main-content">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">PANEL TRANSAKCYJNY</p>
+      <h1 class="page-title">Otwarte zlecenia</h1>
+      <p class="subtitle">Twoje pozycje i bieżące wyniki w jednym miejscu.</p>
     </div>
-    @if (store.closeRefreshRequired()) {
-      <section class="state-panel" aria-label="Odświeżenie zleceń">
-        <p class="field-error" role="alert">{{ closeRefreshError }}</p>
+    <button
+      #addButton
+      data-testid="add-order"
+      class="button primary add-button"
+      type="button"
+      [disabled]="store.status() !== 'ready' || !store.symbols().length"
+      [attr.aria-expanded]="formOpen()"
+      aria-controls="new-order-panel"
+      (click)="openForm()"
+    >
+      <span class="add-button-icon" aria-hidden="true">+</span> Dodaj zlecenie
+    </button>
+  </div>
+  @if (store.closeRefreshRequired()) {
+    <section class="state-panel" aria-label="Odświeżenie zleceń">
+      <p class="field-error" role="alert">{{ closeRefreshError }}</p>
+      <button
+        class="button secondary"
+        type="button"
+        [disabled]="store.closing()"
+        (click)="retryCloseRefresh()"
+      >
+        Odśwież listę zleceń
+      </button>
+    </section>
+  }
+  @let recoverableClosures = store.recoverableClosures();
+  @if (recoverableClosures.length) {
+    <section class="state-panel" data-testid="pending-close" aria-labelledby="pending-close-title">
+      <h2 id="pending-close-title" class="state-panel-title">Potwierdź zamknięcie zleceń</h2>
+      <p class="state-panel-description">
+        Zachowano cenę i klucz każdej próby. Sprawdzenie wyniku nie tworzy nowej operacji.
+      </p>
+      @for (pending of recoverableClosures; track pending.orderId) {
+        <div data-testid="pending-close-operation" [attr.data-order-id]="pending.orderId">
+          <p>Zlecenie nr {{ pending.orderId }} · cena {{ pending.closePrice }}</p>
+          <small>Klucz: {{ pending.key }}</small>
+          <div class="pending-close-actions">
+            <button
+              class="button secondary"
+              type="button"
+              data-testid="resolve-close"
+              [disabled]="store.closeBlocked()"
+              (click)="resolveClosure(pending.orderId)"
+            >
+              Sprawdź wynik zamknięcia
+            </button>
+            <button
+              class="button primary"
+              type="button"
+              data-testid="retry-close"
+              [disabled]="store.closeBlocked() || store.status() !== 'ready'"
+              (click)="closeOrder(pending.orderId)"
+            >
+              Ponów zamknięcie
+            </button>
+          </div>
+        </div>
+      }
+    </section>
+  }
+  @if (store.hasLegacyClosures()) {
+    <section class="state-panel">
+      <h2 class="state-panel-title">Wcześniejsze zamknięcia</h2>
+      <p>Sprawdź, czy na tym koncie zapisano wynik wcześniejszej próby.</p>
+      <button
+        class="button secondary"
+        [disabled]="store.closeBlocked()"
+        (click)="resolveLegacyClosures()"
+      >
+        Sprawdź wcześniejsze zamknięcia
+      </button>
+    </section>
+  }
+  @if (closeError()) {
+    <p class="field-error" role="alert" data-testid="close-error">{{ closeError() }}</p>
+  }
+  @if (formOpen()) {
+    @if (store.reviewingLegacy()) {
+      <section
+        id="new-order-panel"
+        class="state-panel legacy-pending"
+        data-testid="legacy-pending"
+        aria-labelledby="legacy-title"
+      >
+        <h2 id="legacy-title" class="state-panel-title">Sprawdź wcześniejsze zlecenie</h2>
+        <p class="state-panel-description">
+          Zachowano niepotwierdzone zlecenie z poprzedniej wersji. Mogło już zostać zapisane. Możesz
+          sprawdzić wynik na tym koncie.
+        </p>
+        <p class="state-panel-description">
+          Sprawdzenie odczyta zapisany wynik bez tworzenia nowego zlecenia. Brak wyniku nie usuwa
+          zachowanej operacji.
+        </p>
         <button
           class="button secondary"
           type="button"
-          [disabled]="store.closing()"
-          (click)="retryCloseRefresh()"
+          aria-label="Zamknij formularz"
+          [disabled]="store.saving()"
+          (click)="closeForm()"
         >
-          Odśwież listę zleceń
+          Zamknij
+        </button>
+        <button
+          class="button primary"
+          type="button"
+          [disabled]="store.saving()"
+          (click)="resolveLegacyOrder()"
+        >
+          {{ store.saving() ? 'Sprawdzanie…' : 'Sprawdź wynik zlecenia' }}
+        </button>
+        <button
+          class="button secondary"
+          type="button"
+          [disabled]="store.saving()"
+          (click)="store.deferLegacyRecovery()"
+        >
+          Przejdź do nowego zlecenia
+        </button>
+        @if (formError()) {
+          <p class="field-error" role="alert">{{ formError() }}</p>
+        }
+      </section>
+    } @else {
+      @defer (when formOpen()) {
+        <app-order-form
+          id="new-order-panel"
+          [symbols]="store.symbols()"
+          [price]="store.selectedPrice()"
+          [unavailableReason]="
+            store.unavailablePriceReason()
+              ? priceReasonLabel[store.unavailablePriceReason()!]
+              : null
+          "
+          [submitError]="formError()"
+          [saving]="store.saving()"
+          [initialOrder]="restoredOrder()"
+          [retryOrder]="store.pendingOrder()"
+          (symbolChange)="selectSymbol($event)"
+          (submitted)="addOrder($event)"
+          (cancelled)="closeForm()"
+        />
+      } @placeholder {
+        <p role="status">Ładowanie formularza…</p>
+      }
+    }
+  }
+  @switch (store.status()) {
+    @case ('loading') {
+      <section class="state-panel" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <h2 class="state-panel-title">Ładowanie zleceń</h2>
+        <p class="state-panel-description">Pobieranie pozycji i danych instrumentów…</p>
+      </section>
+    }
+    @case ('error') {
+      <section class="state-panel" role="alert">
+        <h2 class="state-panel-title">Nie udało się załadować danych</h2>
+        <p class="state-panel-description">{{ store.error() }}</p>
+        <button class="button primary" type="button" (click)="store.load()">
+          Spróbuj ponownie
         </button>
       </section>
     }
-    @let recoverableClosures = store.recoverableClosures();
-    @if (recoverableClosures.length) {
-      <section
-        class="state-panel"
-        data-testid="pending-close"
-        aria-labelledby="pending-close-title"
-      >
-        <h2 id="pending-close-title" class="state-panel-title">Potwierdź zamknięcie zleceń</h2>
-        <p class="state-panel-description">
-          Zachowano cenę i klucz każdej próby. Sprawdzenie wyniku nie tworzy nowej operacji.
-        </p>
-        @for (pending of recoverableClosures; track pending.orderId) {
-          <div data-testid="pending-close-operation" [attr.data-order-id]="pending.orderId">
-            <p>Zlecenie nr {{ pending.orderId }} · cena {{ pending.closePrice }}</p>
-            <small>Klucz: {{ pending.key }}</small>
-            <div class="pending-close-actions">
-              <button
-                class="button secondary"
-                type="button"
-                data-testid="resolve-close"
-                [disabled]="store.closeBlocked()"
-                (click)="resolveClosure(pending.orderId)"
-              >
-                Sprawdź wynik zamknięcia
-              </button>
-              <button
-                class="button primary"
-                type="button"
-                data-testid="retry-close"
-                [disabled]="store.closeBlocked() || store.status() !== 'ready'"
-                (click)="closeOrder(pending.orderId)"
-              >
-                Ponów zamknięcie
-              </button>
-            </div>
+    @case ('ready') {
+      <section aria-labelledby="positions-title">
+        <div class="table-toolbar">
+          <div class="table-title">
+            <h2 class="table-title-heading" id="positions-title">Pozycje</h2>
+            <span class="positions-count" data-testid="orders-count">{{
+              store.orders().length
+            }}</span
+            ><span class="symbols-count" data-testid="groups-count"
+              >{{ store.groups().length }} symboli</span
+            >
           </div>
+          <div
+            class="connection"
+            role="status"
+            [class.connected]="store.connectionStatus() === 'connected'"
+            [class.disconnected]="store.connectionStatus() === 'reconnecting'"
+          >
+            <span class="status-dot" aria-hidden="true"></span>
+            @switch (store.connectionStatus()) {
+              @case ('connected') {
+                Połączono z kwotowaniami
+              }
+              @case ('reconnecting') {
+                Ponowne łączenie{{ store.retryDelay() ? ' za ' + store.retryDelay() + ' s' : '…' }}
+              }
+              @default {
+                Łączenie z kwotowaniami…
+              }
+            }
+          </div>
+        </div>
+        @if (store.groups().length) {
+          <app-orders-table
+            [groups]="store.groups()"
+            [quoteFreshness]="store.quoteFreshness()"
+            [closeQuoteErrors]="closeQuoteErrors()"
+            [expanded]="expanded()"
+            [closing]="store.closeBlocked()"
+            (toggleGroup)="toggleGroup($event)"
+            (closeOrder)="closeOrder($event)"
+            (closeGroup)="closeGroup($event)"
+          />
+        } @else {
+          <section class="state-panel empty">
+            <span class="empty-symbol" aria-hidden="true">≡</span>
+            <h2 class="state-panel-title">Brak otwartych zleceń</h2>
+            <p class="state-panel-description">
+              {{
+                store.symbols().length
+                  ? 'Dodaj zlecenie, aby otworzyć nową pozycję.'
+                  : 'Źródło danych nie zawiera zleceń ani symboli do wyboru.'
+              }}
+            </p>
+          </section>
         }
+        <div class="table-footer">
+          <span>Kliknij grupę, aby zobaczyć szczegóły zleceń.</span
+          ><span>Daty w lokalnej strefie czasowej</span>
+        </div>
       </section>
     }
-    @if (closeError()) {
-      <p class="field-error" role="alert" data-testid="close-error">{{ closeError() }}</p>
-    }
-    @if (formOpen()) {
-      @if (store.legacyPending(); as legacy) {
-        <section
-          id="new-order-panel"
-          class="state-panel legacy-pending"
-          data-testid="legacy-pending"
-          aria-labelledby="legacy-title"
-        >
-          <h2 id="legacy-title" class="state-panel-title">Sprawdź wcześniejsze zlecenie</h2>
-          <p class="state-panel-description">
-            Zachowano niepotwierdzone zlecenie z poprzedniej wersji. Mogło już zostać zapisane.
-            Sprawdź jego wynik przed dodaniem kolejnego.
-          </p>
-          <dl>
-            <dt>Klucz operacji</dt>
-            <dd>{{ legacy.key }}</dd>
-            <dt>Symbol</dt>
-            <dd>{{ legacy.request.symbol }}</dd>
-            <dt>Strona</dt>
-            <dd>{{ legacy.request.side }}</dd>
-            <dt>Wolumen</dt>
-            <dd>{{ legacy.request.size }}</dd>
-            <dt>Cena z pierwszej próby</dt>
-            <dd>{{ legacy.request.openPrice }}</dd>
-            <dt>Czas z pierwszej próby</dt>
-            <dd>{{ legacy.request.openTime | date: 'dd.MM.yyyy HH:mm:ss.SSS' }}</dd>
-          </dl>
-          <p class="state-panel-description">
-            Sprawdzenie odczyta zapisany wynik bez tworzenia nowego zlecenia. Brak wyniku nie usuwa
-            zachowanej operacji.
-          </p>
-          <button
-            class="button secondary"
-            type="button"
-            aria-label="Zamknij formularz"
-            [disabled]="store.saving()"
-            (click)="closeForm()"
-          >
-            Zamknij
-          </button>
-          <button
-            class="button primary"
-            type="button"
-            [disabled]="store.saving()"
-            (click)="resolveLegacyOrder()"
-          >
-            {{ store.saving() ? 'Sprawdzanie…' : 'Sprawdź wynik zlecenia' }}
-          </button>
-          @if (formError()) {
-            <p class="field-error" role="alert">{{ formError() }}</p>
-          }
-        </section>
-      } @else {
-        @defer (when formOpen()) {
-          <app-order-form
-            id="new-order-panel"
-            [symbols]="store.symbols()"
-            [price]="store.selectedPrice()"
-            [unavailableReason]="
-              store.unavailablePriceReason()
-                ? priceReasonLabel[store.unavailablePriceReason()!]
-                : null
-            "
-            [submitError]="formError()"
-            [saving]="store.saving()"
-            [initialOrder]="restoredOrder()"
-            [retryOrder]="store.pendingOrder()"
-            (symbolChange)="selectSymbol($event)"
-            (submitted)="addOrder($event)"
-            (cancelled)="closeForm()"
-          />
-        } @placeholder {
-          <p role="status">Ładowanie formularza…</p>
-        }
-      }
-    }
-    @switch (store.status()) {
-      @case ('loading') {
-        <section class="state-panel" role="status">
-          <span class="spinner" aria-hidden="true"></span>
-          <h2 class="state-panel-title">Ładowanie zleceń</h2>
-          <p class="state-panel-description">Pobieranie pozycji i danych instrumentów…</p>
-        </section>
-      }
-      @case ('error') {
-        <section class="state-panel" role="alert">
-          <h2 class="state-panel-title">Nie udało się załadować danych</h2>
-          <p class="state-panel-description">{{ store.error() }}</p>
-          <button class="button primary" type="button" (click)="store.load()">
-            Spróbuj ponownie
-          </button>
-        </section>
-      }
-      @case ('ready') {
-        <section aria-labelledby="positions-title">
-          <div class="table-toolbar">
-            <div class="table-title">
-              <h2 class="table-title-heading" id="positions-title">Pozycje</h2>
-              <span class="positions-count" data-testid="orders-count">{{
-                store.orders().length
-              }}</span
-              ><span class="symbols-count" data-testid="groups-count"
-                >{{ store.groups().length }} symboli</span
-              >
-            </div>
-            <div
-              class="connection"
-              role="status"
-              [class.connected]="store.connectionStatus() === 'connected'"
-              [class.disconnected]="store.connectionStatus() === 'reconnecting'"
-            >
-              <span class="status-dot" aria-hidden="true"></span>
-              @switch (store.connectionStatus()) {
-                @case ('connected') {
-                  Połączono z kwotowaniami
-                }
-                @case ('reconnecting') {
-                  Ponowne łączenie{{
-                    store.retryDelay() ? ' za ' + store.retryDelay() + ' s' : '…'
-                  }}
-                }
-                @default {
-                  Łączenie z kwotowaniami…
-                }
-              }
-            </div>
-          </div>
-          @if (store.groups().length) {
-            <app-orders-table
-              [groups]="store.groups()"
-              [quoteFreshness]="store.quoteFreshness()"
-              [closeQuoteErrors]="closeQuoteErrors()"
-              [expanded]="expanded()"
-              [closing]="store.closeBlocked()"
-              (toggleGroup)="toggleGroup($event)"
-              (closeOrder)="closeOrder($event)"
-              (closeGroup)="closeGroup($event)"
-            />
-          } @else {
-            <section class="state-panel empty">
-              <span class="empty-symbol" aria-hidden="true">≡</span>
-              <h2 class="state-panel-title">Brak otwartych zleceń</h2>
-              <p class="state-panel-description">
-                {{
-                  store.symbols().length
-                    ? 'Dodaj zlecenie, aby otworzyć nową pozycję.'
-                    : 'Źródło danych nie zawiera zleceń ani symboli do wyboru.'
-                }}
-              </p>
-            </section>
-          }
-          <div class="table-footer">
-            <span>Kliknij grupę, aby zobaczyć szczegóły zleceń.</span
-            ><span>Daty w lokalnej strefie czasowej</span>
-          </div>
-        </section>
-      }
-    }
-    <footer class="page-footer">
-      <span class="demo-badge">DEMO</span> Utworzenie i zamknięcie zleceń są zapisywane na serwerze.
-      Ceny są snapshotem kwotowań w ramach symulacji.
-    </footer>
-  </main>
-</div>
+  }
+  <footer class="page-footer">
+    <span class="demo-badge">DEMO</span> Utworzenie i zamknięcie zleceń są zapisywane na serwerze.
+    Ceny są snapshotem kwotowań w ramach symulacji.
+  </footer>
+</main>
 <app-notifications
   [messages]="notifications.messages()"
   (dismiss)="notifications.dismiss($event)"

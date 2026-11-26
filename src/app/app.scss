@@ -1,0 +1,85 @@
+.app-shell {
+  max-width: 1720px;
+  margin: 0 auto;
+  padding: 0 40px;
+}
+
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 22px 0;
+  border-bottom: 1px solid var(--border);
+  gap: 16px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 18px;
+  font-weight: 750;
+  text-decoration: none;
+  color: inherit;
+  letter-spacing: -0.04em;
+}
+
+.brand-light {
+  font-weight: 400;
+  margin-left: 3px;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  border-radius: 8px;
+}
+
+.brand-mark-path {
+  stroke: currentColor;
+  stroke-width: 2.5;
+  fill: none;
+  stroke-linecap: round;
+}
+
+.account-actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.login-panel {
+  width: min(100%, 360px);
+  margin: 12vh auto;
+}
+.login-panel form {
+  display: grid;
+  gap: 10px;
+}
+.login-panel input {
+  padding: 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+.auth-error {
+  color: var(--error-text);
+}
+.login-panel .auth-error,
+.login-panel input:has(+ .auth-error) {
+  margin: 0;
+}
+@media (max-width: 700px) {
+  .app-shell {
+    padding: 0 16px;
+  }
+  .topbar {
+    flex-wrap: wrap;
+  }
+}

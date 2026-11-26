@@ -2,15 +2,25 @@ import assert from 'node:assert/strict';
 import { createPrismaClient } from './client';
 import { loadFixtures } from './fixtures';
 
-async function main() {
+export async function verifySeedSnapshot(connectionString?: string) {
   const expected = loadFixtures();
-  const prisma = createPrismaClient();
+  const prisma = createPrismaClient(connectionString);
   try {
     const contracts = await prisma.contractType.findMany();
     const instruments = await prisma.instrument.findMany();
+    const demoA = await prisma.user.findUniqueOrThrow({
+      where: { login: 'demo-a' },
+      select: { id: true },
+    });
+    const demoB = await prisma.user.findUniqueOrThrow({
+      where: { login: 'demo-b' },
+      select: { id: true },
+    });
+    assert.equal(await prisma.order.count({ where: { userId: demoB.id } }), 0);
     const orders = await prisma.order.findMany({
       select: {
         id: true,
+        userId: true,
         displayOrder: true,
         symbol: true,
         side: true,
@@ -50,6 +60,7 @@ async function main() {
     for (const row of expected.orders) {
       const actual = orders.find((item) => item.id === row.id);
       assert(actual, `Missing order ${row.id}`);
+      assert.equal(actual.userId, demoA.id);
       assert.equal(actual.displayOrder, row.displayOrder, `Order display position ${row.id}`);
       assert.equal(actual.symbol, row.symbol);
       assert.equal(actual.side, row.side);
@@ -92,7 +103,9 @@ async function main() {
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  verifySeedSnapshot().catch((error: unknown) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

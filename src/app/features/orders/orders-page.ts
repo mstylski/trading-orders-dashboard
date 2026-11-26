@@ -15,7 +15,6 @@ import { QuotesService } from './data/quotes.service';
 import { OrdersTable } from './components/orders-table/orders-table';
 import { OrderForm } from './components/order-form/order-form';
 import { CloseOrdersResult, NewOrder, Order, OrderGroup } from './models/order.models';
-import { ThemeSwitcher } from '../../shared/ui/theme-switcher/theme-switcher';
 import { Notifications } from '../../shared/ui/notifications/notifications';
 import { NotificationService } from '../../shared/notifications/notification.service';
 import {
@@ -23,7 +22,6 @@ import {
   closeOrderErrorLabel,
   priceReasonLabel,
 } from './components/order-labels';
-import { DatePipe } from '@angular/common';
 
 type CloseTarget = number | string;
 const CLOSE_QUOTE_ERROR_TTL_MS = 10_000;
@@ -31,7 +29,7 @@ const CLOSE_QUOTE_ERROR_TTL_MS = 10_000;
 @Component({
   selector: 'app-orders-page',
   providers: [OrdersStore, QuotesService, NotificationService],
-  imports: [OrdersTable, OrderForm, ThemeSwitcher, Notifications, DatePipe],
+  imports: [OrdersTable, OrderForm, Notifications],
   templateUrl: './orders-page.html',
   styleUrl: './orders-page.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -138,6 +136,11 @@ export class OrdersPage implements OnInit {
   protected resolveClosure(id: number): void {
     this.closeError.set(null);
     this.store.resolveClosure(id).subscribe((result) => this.handleClosed(result));
+  }
+
+  protected resolveLegacyClosures(): void {
+    this.closeError.set(null);
+    this.store.resolveLegacyClosures().subscribe((result) => this.handleClosed(result));
   }
 
   protected retryCloseRefresh(): void {

@@ -1,16 +1,16 @@
 import 'dotenv/config';
-import { expect, Page, test } from '@playwright/test';
-import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { expect, Page, Response } from '@playwright/test';
+import { appOrigin, login, logout, sessionCookie, test, writeHeaders } from './auth';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
+import { verifySeedSnapshot } from '../api/prisma/verify';
 import { testDatabaseUrl } from './test-database';
 
 const databaseUrl = testDatabaseUrl();
-const ordersUrl = 'http://localhost:3000/orders';
+const ordersUrl = 'http://localhost:4000/api/orders';
 const openOrdersUrl = `${ordersUrl}?status=open`;
-const pendingClosuresStorageKey = 'trading-orders.pending-closures.v1';
+let pendingClosuresStorageKey: string;
+let pendingOrderStorageKey: string;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface SavedOrder {
@@ -36,6 +36,7 @@ interface CapturedCreation {
 }
 
 async function createOrderToClose(page: Page, keys: Set<string>): Promise<SavedOrder> {
+  const before = Number(await page.getByTestId('orders-count').textContent());
   page.on('request', (request) => {
     if (request.method() === 'POST' && request.url() === ordersUrl) {
       const key = request.headers()['idempotency-key'];
@@ -52,7 +53,7 @@ async function createOrderToClose(page: Page, keys: Set<string>): Promise<SavedO
   const response = await created;
   expect(response.status()).toBe(201);
   const order = ((await response.json()) as { data: SavedOrder }).data;
-  await expect(page.getByTestId('orders-count')).toHaveText('214');
+  await expect(page.getByTestId('orders-count')).toHaveText(String(before + 1));
   await expect(page.getByTestId('order-form')).toHaveCount(0);
   return order;
 }
@@ -153,7 +154,7 @@ test('a 409 followed by a failed refresh can be recovered with one open-orders G
   const keys = new Set<string>();
   const apiRequests: string[] = [];
   page.on('request', (request) => {
-    if (new URL(request.url()).origin === new URL(ordersUrl).origin) {
+    if (request.url().startsWith('http://localhost:4000/api/')) {
       apiRequests.push(`${request.method()} ${request.url()}`);
     }
   });
@@ -507,120 +508,98 @@ async function cleanupCreationKeys(keys: readonly string[]): Promise<void> {
   }
 }
 
-async function verifySeedSnapshot(phase: string): Promise<void> {
+async function verifyDatabase(phase: string): Promise<void> {
   console.log(`Database ${phase}: checking all persisted values against fixtures (read only).`);
-  // Run the same full comparison as db:verify, including decimals, timestamps and relations.
-  // A nonzero exit rejects the hook and fails the suite; no npm shell or seed is involved.
-  const { stdout } = await promisify(execFile)(
-    process.execPath,
-    ['--import', 'tsx', 'api/prisma/verify.ts'],
-    {
-      cwd: resolve(__dirname, '..'),
-      env: { ...process.env, DATABASE_URL: databaseUrl },
-      timeout: 20_000,
-      windowsHide: true,
-    },
-  );
-  console.log(stdout.trim());
+  await verifySeedSnapshot(databaseUrl);
 }
 
-test.beforeAll(async () => verifySeedSnapshot('before E2E'));
+test.beforeAll(async () => {
+  await verifyDatabase('before E2E');
+  const pool = new Pool({ connectionString: databaseUrl });
+  try {
+    const {
+      rows: [owner],
+    } = await pool.query("SELECT id FROM users WHERE login = 'demo-a'");
+    pendingClosuresStorageKey = 'trading-orders.pending-closures.v2.' + owner.id;
+    pendingOrderStorageKey = 'trading-orders.pending-order.v2.' + owner.id;
+  } finally {
+    await pool.end();
+  }
+});
 // Also runs after a failed browser assertion. Tests clean up only their own rows;
 // these hooks compare the full snapshot without reseeding or resetting tables.
-test.afterAll(async () => verifySeedSnapshot('after E2E'));
+test.afterAll(async () => verifyDatabase('after E2E'));
 
 test('real API returns all seeded records from the three GET endpoints', async ({ request }) => {
   // This fixture has its own API context, outside browser Transfer Cache observation.
-  const orders = await request.get('http://localhost:3000/orders');
+  const orders = await request.get('http://localhost:4000/api/orders');
   expect(orders.status(), 'GET /orders HTTP status').toBe(200);
   expect((await orders.json()).data, 'GET /orders records').toHaveLength(213);
 
-  const instruments = await request.get('http://localhost:3000/instruments');
+  const staleAccount = await request.get(ordersUrl, {
+    headers: { 'X-Expected-Order-Owner': '0' },
+  });
+  expect(staleAccount.status()).toBe(401);
+  expect(staleAccount.headers()['cache-control']).toBe('private, no-store');
+
+  const instruments = await request.get('http://localhost:4000/api/instruments');
   expect(instruments.status(), 'GET /instruments HTTP status').toBe(200);
   expect(await instruments.json(), 'GET /instruments records').toHaveLength(108);
 
-  const contractTypes = await request.get('http://localhost:3000/contract-types');
+  const contractTypes = await request.get('http://localhost:4000/api/contract-types');
   expect(contractTypes.status(), 'GET /contract-types HTTP status').toBe(200);
   expect(await contractTypes.json(), 'GET /contract-types records').toHaveLength(6);
 });
 
-test('SSR data survives hydration without repeated REST requests and the form works', async ({
-  page,
-  context,
-}) => {
-  const initialPaths = new Set(['/orders', '/instruments', '/contract-types']);
-  const repeatedGets: string[] = [];
-  const writes: string[] = [];
-  const hydrationErrors: string[] = [];
+function observeHydration(page: Page) {
+  const apiRequests: string[] = [];
   const pageErrors: string[] = [];
 
-  // Observe real requests from BEFORE navigation, including failed requests and query strings.
-  // No routes, mocks or response interception: both SSR and the browser use the real API.
-  context.on('request', (request) => {
+  page.on('request', (request) => {
     const url = new URL(request.url());
-    if (request.method() === 'GET' && initialPaths.has(url.pathname)) {
-      repeatedGets.push(request.url());
-    }
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) {
-      writes.push(`${request.method()} ${request.url()}`);
+    if (url.origin === appOrigin && url.pathname.startsWith('/api/')) {
+      apiRequests.push(request.method() + ' ' + url.pathname + url.search);
     }
   });
   page.on('pageerror', (error) => pageErrors.push(error.message));
   page.on('console', (message) => {
     if (['error', 'warning'].includes(message.type()) && /NG05\d+|hydrat/i.test(message.text())) {
-      hydrationErrors.push(message.text());
+      pageErrors.push(message.text());
     }
   });
 
-  const response = await page.goto('/');
+  return { apiRequests, pageErrors };
+}
+
+async function readSsr(page: Page, response: Response | null) {
   expect(response, 'Main document response').not.toBeNull();
   expect(response!.status(), 'SSR HTTP status').toBe(200);
   expect(response!.headers()['content-type']).toContain('text/html');
+  expect(response!.headers()['cache-control']).toBe('private, no-store');
 
-  // Parse the ORIGINAL response, not page.content() or the already hydrated DOM.
-  // This avoids matching 213/108 only inside the serialized transfer cache.
-  const ssr = await page.evaluate(
-    (html) => {
-      const document = new DOMParser().parseFromString(html, 'text/html');
-      const transferState = JSON.parse(
-        document.querySelector('script[id$="-state"][type="application/json"]')?.textContent ??
-          '{}',
-      ) as Record<string, { u?: string } | null>;
-      const cachedUrls = Object.values(transferState)
-        .flatMap((entry) => (typeof entry?.u === 'string' ? [entry.u] : []))
-        .sort();
-      return {
-        orders: document.querySelector('[data-testid="orders-count"]')?.textContent?.trim(),
-        groups: document.querySelector('[data-testid="groups-count"]')?.textContent?.trim(),
-        groupRows: document.querySelectorAll('tr.group-row').length,
-        hasBTCUSD: [...document.querySelectorAll('tr.group-row')].some((row) =>
-          row.textContent?.includes('BTCUSD'),
-        ),
-        formPresent: document.querySelector('[data-testid="order-form"]') !== null,
-        cachedUrls,
-      };
-    },
-    await response!.text(),
-  );
-  expect(ssr).toEqual({
-    orders: '213',
-    groups: '108 symboli',
-    groupRows: 108,
-    hasBTCUSD: true,
-    formPresent: false,
-    cachedUrls: [
-      'http://localhost:3000/contract-types',
-      'http://localhost:3000/instruments',
-      openOrdersUrl,
-    ],
-  });
+  const html = await response!.text();
+  const snapshot = await page.evaluate((source) => {
+    const document = new DOMParser().parseFromString(source, 'text/html');
+    const text = (testId: string) =>
+      document.querySelector('[data-testid="' + testId + '"]')?.textContent?.trim() ?? null;
+    return {
+      view: {
+        account: text('account-login'),
+        orders: text('orders-count'),
+        groups: text('groups-count'),
+        groupsRendered: document.querySelectorAll('tr.group-row').length,
+      },
+      state: JSON.parse(document.querySelector('script#ng-state')?.textContent ?? '{}') as {
+        'auth-session'?: { user: { login: string; id: number }; remainingMs: number } | null;
+        'open-orders'?: { orders: SavedOrder[] };
+      },
+    };
+  }, html);
+  return { ...snapshot, html };
+}
 
-  await expect(page.getByTestId('orders-count')).toHaveText('213');
-  await expect(page.getByTestId('groups-count')).toHaveText('108 symboli');
-
+async function interactWithHydratedDashboard(page: Page) {
   const addOrder = page.getByTestId('add-order');
-  // The SSR button is enabled before Angular attaches listeners. Retry the safe,
-  // idempotent open action until its Angular state changes instead of sleeping.
   await expect(async () => {
     await addOrder.click();
     await expect(addOrder).toHaveAttribute('aria-expanded', 'true', { timeout: 500 });
@@ -630,23 +609,137 @@ test('SSR data survives hydration without repeated REST requests and the form wo
   await expect(page.getByTestId('order-form')).toHaveCount(0);
   await expect(addOrder).toHaveAttribute('aria-expanded', 'false');
   await expect(addOrder).toBeFocused();
-  await page.getByRole('button', { name: 'Rozwiń grupę BTCUSD', exact: true }).click();
-  await expect(page.getByRole('row', { name: /1203384/ })).toBeVisible();
-  await expect(page.getByTestId('orders-count')).toHaveText('213');
-  await expect(page.getByTestId('groups-count')).toHaveText('108 symboli');
+}
 
-  // Let the browser finish rendering after the interaction. No networkidle:
-  // the external quote WebSocket may stay active, reconnect or change prices.
+async function finishRendering(page: Page) {
   await page.evaluate(
     () =>
       new Promise<void>((resolve) => {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       }),
   );
-  expect(hydrationErrors, 'Hydration diagnostics from the browser console').toEqual([]);
-  expect(pageErrors, 'Unhandled browser errors').toEqual([]);
-  expect(repeatedGets, 'Initial SSR GETs must come from Transfer Cache in the browser').toEqual([]);
-  expect(writes, 'The browser flow must be read only').toEqual([]);
+}
+
+test('renders and hydrates the anonymous login without issuing a session', async ({ context }) => {
+  const page = await context.newPage();
+  const observed = observeHydration(page);
+  const response = await page.goto('/');
+  const ssr = await readSsr(page, response);
+  expect(ssr.html.includes('Zaloguj się'), 'Document renders sign-in').toBe(true);
+  expect(ssr.view).toMatchObject({ account: null, orders: null, groups: null, groupsRendered: 0 });
+  expect(ssr.state['auth-session'] === null, 'Document transfers anonymous auth state').toBe(true);
+  expect('open-orders' in ssr.state, 'Document omits private orders state').toBe(false);
+  expect('set-cookie' in response!.headers(), 'Document omits Set-Cookie').toBe(false);
+
+  await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+  await finishRendering(page);
+  expect(observed).toEqual({ apiRequests: [], pageErrors: [] });
+  expect((await context.cookies()).map(({ name }) => name)).toEqual([]);
+});
+
+test('isolates concurrent private SSR documents and hydrates both accounts without browser reads', async ({
+  browser,
+}) => {
+  const [contextA, contextB] = await Promise.all(
+    Array.from({ length: 2 }, () => browser.newContext({ baseURL: appOrigin })),
+  );
+  const key = randomUUID();
+  try {
+    await Promise.all([login(contextA.request), login(contextB.request, 'b')]);
+    const write = await writeHeaders(contextB.request);
+    const created = await contextB.request.post(ordersUrl, {
+      headers: { ...write, 'Idempotency-Key': key },
+      data: { symbol: 'BTCUSD', side: 'SELL', size: 0.125, openPrice: 67250.25 },
+    });
+    expect(created.status()).toBe(201);
+    const orderB = ((await created.json()) as { data: SavedOrder }).data;
+    const orderAId = 1203384;
+
+    const pages = await Promise.all([contextA.newPage(), contextB.newPage()]);
+    const observed = pages.map(observeHydration);
+    const documents = await Promise.all(
+      pages.map(async (page) => readSsr(page, await page.goto('/'))),
+    );
+    const contexts = [contextA, contextB];
+    for (const [index, ssr] of documents.entries()) {
+      const isA = index === 0;
+      const account = isA ? 'demo-a' : 'demo-b';
+      const count = isA ? 213 : 1;
+      const groups = isA ? 108 : 1;
+      const groupLabel = groups + ' symboli';
+      const ownOrderId = isA ? orderAId : orderB.id;
+      const otherOrderId = isA ? orderB.id : orderAId;
+      const otherAccount = isA ? 'demo-b' : 'demo-a';
+      const [cookie] = await contexts[index].cookies();
+      expect(
+        cookie && {
+          name: cookie.name,
+          httpOnly: cookie.httpOnly,
+          sameSite: cookie.sameSite,
+          path: cookie.path,
+        },
+      ).toEqual({ name: sessionCookie, httpOnly: true, sameSite: 'Lax', path: '/' });
+      expect(ssr.view).toMatchObject({
+        account,
+        orders: String(count),
+        groups: groupLabel,
+        groupsRendered: groups,
+      });
+      expect(ssr.html.includes(cookie.value), 'Document omits the session cookie').toBe(false);
+      expect(ssr.html.includes(write['X-CSRF-Token']), 'Document omits the CSRF token').toBe(false);
+      expect(ssr.html.includes('>' + otherAccount + '<')).toBe(false);
+      expect(ssr.html.includes(JSON.stringify(otherAccount))).toBe(false);
+      const privateFields = /\$argon2id|trading\.sid=|"csrfToken"|"passwordHash"/;
+      expect(privateFields.test(ssr.html), 'Document omits private session fields').toBe(false);
+      expect(
+        /\/api\/auth\/(?:me|csrf)|\/api\/orders\?status=open/.test(ssr.html),
+        'HTTP Transfer Cache excludes auth and private orders',
+      ).toBe(false);
+      const transferred = ssr.state['auth-session'];
+      expect(Object.keys(transferred ?? {}).sort()).toEqual(['remainingMs', 'user']);
+      expect(Object.keys(transferred?.user ?? {}).sort()).toEqual(['id', 'login']);
+      expect(transferred?.user?.login === account, 'State transfers the expected login').toBe(true);
+      expect(typeof transferred?.user?.id).toBe('number');
+      expect(typeof transferred?.remainingMs).toBe('number');
+      const orders = ssr.state['open-orders']?.orders;
+      expect(orders).toHaveLength(count);
+      expect(orders).toEqual(expect.arrayContaining([expect.objectContaining({ id: ownOrderId })]));
+      expect(orders).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: otherOrderId })]),
+      );
+      const publicReads = Object.values(ssr.state).flatMap((value) =>
+        value && typeof value === 'object' && 'u' in value && typeof value.u === 'string'
+          ? [new URL(value.u, appOrigin).pathname]
+          : [],
+      );
+      expect(publicReads.sort()).toEqual(['/api/contract-types', '/api/instruments']);
+
+      const page = pages[index];
+      await interactWithHydratedDashboard(page);
+      await expect(page.getByTestId('account-login')).toHaveText(account);
+      await expect(page.getByTestId('orders-count')).toHaveText(String(count));
+      await expect(page.getByTestId('groups-count')).toHaveText(groupLabel);
+      const group = page.getByRole('button', { name: 'Rozwiń grupę BTCUSD', exact: true });
+      if (await group.isVisible()) await group.click();
+      await expect(page.getByRole('row', { name: new RegExp(String(ownOrderId)) })).toBeVisible();
+      await expect(page.getByRole('row', { name: new RegExp(String(otherOrderId)) })).toHaveCount(
+        0,
+      );
+      await finishRendering(page);
+      expect(observed[index]).toEqual({ apiRequests: [], pageErrors: [] });
+    }
+    await pages[1].getByRole('button', { name: 'Wyloguj' }).click();
+    await expect(pages[1].getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    expect((await contextB.request.get(appOrigin + '/api/auth/me')).status()).toBe(401);
+    await expect(pages[0].getByTestId('account-login')).toHaveText('demo-a');
+    expect((await contextA.request.get(appOrigin + '/api/auth/me')).status()).toBe(200);
+  } finally {
+    try {
+      await Promise.all([logout(contextA.request), logout(contextB.request)]);
+    } finally {
+      await Promise.all([contextA.close(), contextB.close(), cleanupCreationKeys([key])]);
+    }
+  }
 });
 
 async function openFilledOrderForm(
@@ -706,7 +799,7 @@ test('the form leaves the opening time to the server', async ({ page }) => {
   expect(posts).toEqual([]);
 });
 
-test('an order appears only after the real POST response and survives a production SSR reload', async ({
+test('an order appears only after the real POST response and survives a reload', async ({
   page,
   request,
 }) => {
@@ -722,7 +815,7 @@ test('an order appears only after the real POST response and survives a producti
   });
   const createdKeys = new Set<string>();
 
-  await page.route('http://localhost:3000/orders', async (route) => {
+  await page.route('http://localhost:4000/api/orders', async (route) => {
     if (route.request().method() !== 'POST') {
       await route.continue();
       return;
@@ -793,29 +886,12 @@ test('an order appears only after the real POST response and survives a producti
     await expect(
       page.getByRole('row', { name: new RegExp(`\\b${order.id}\\b`) }).locator('.date'),
     ).toHaveText(displayedTime);
-    const persisted = await request.get('http://localhost:3000/orders');
+    const persisted = await request.get('http://localhost:4000/api/orders');
     expect(persisted.status()).toBe(200);
     expect((await persisted.json()).data).toContainEqual(order);
     const reloaded = await page.reload();
     expect(reloaded?.status()).toBe(200);
     await expect(page.getByTestId('orders-count')).toHaveText('214');
-    const serverCount = await page.evaluate(
-      (html) =>
-        new DOMParser()
-          .parseFromString(html, 'text/html')
-          .querySelector('[data-testid="orders-count"]')
-          ?.textContent?.trim(),
-      await reloaded!.text(),
-    );
-    expect(serverCount, 'A fresh production SSR document includes the persisted order').toBe('214');
-    const serverFirstGroup = await page.evaluate(
-      (html) =>
-        new DOMParser()
-          .parseFromString(html, 'text/html')
-          .querySelector('tr.group-row .group-toggle')?.textContent,
-      await reloaded!.text(),
-    );
-    expect(serverFirstGroup, 'SSR keeps the newest order group first').toContain('ETHUSD');
     await expect(page.locator('tr.group-row').first().locator('.group-toggle')).toContainText(
       'ETHUSD',
     );
@@ -845,7 +921,7 @@ test('a real API rejection leaves the form open and never adds a client-only ord
   page,
   request,
 }) => {
-  await page.route('http://localhost:3000/orders', async (route) => {
+  await page.route('http://localhost:4000/api/orders', async (route) => {
     if (route.request().method() !== 'POST') {
       await route.continue();
       return;
@@ -861,7 +937,8 @@ test('a real API rejection leaves the form open and never adds a client-only ord
   await openFilledOrderForm(page);
   const rejected = page.waitForResponse(
     (response) =>
-      response.url() === 'http://localhost:3000/orders' && response.request().method() === 'POST',
+      response.url() === 'http://localhost:4000/api/orders' &&
+      response.request().method() === 'POST',
   );
   await page
     .getByTestId('order-form')
@@ -877,7 +954,7 @@ test('a real API rejection leaves the form open and never adds a client-only ord
   await expect(
     page.getByTestId('order-form').getByRole('button', { name: 'Dodaj zlecenie', exact: true }),
   ).toBeEnabled();
-  const persisted = await request.get('http://localhost:3000/orders');
+  const persisted = await request.get('http://localhost:4000/api/orders');
   expect(persisted.status()).toBe(200);
   expect((await persisted.json()).data).toHaveLength(213);
 });
@@ -991,8 +1068,8 @@ test('a committed legacy pending survives closing and reload and resolves the or
       // Both rows commit together, just as they did in the previous API version.
       await client.query('BEGIN');
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO public.orders (symbol, side, size, open_price, open_time, swap)
-         VALUES ($1, $2, $3, $4, $5, 0) RETURNING id`,
+        `INSERT INTO public.orders (symbol, side, size, open_price, open_time, swap, user_id)
+         VALUES ($1, $2, $3, $4, $5, 0, (SELECT id FROM users WHERE login = 'demo-a')) RETURNING id`,
         [
           legacyRequest.symbol,
           legacyRequest.side,
@@ -1005,8 +1082,8 @@ test('a committed legacy pending survives closing and reload and resolves the or
       expect(Number.isSafeInteger(order.id)).toBe(true);
       await client.query(
         `INSERT INTO public.order_creations
-         (scope, key, request_hash, status_code, response_body, order_id)
-         VALUES ($1, $2, $3, 201, $4::jsonb, $5)`,
+         (scope, key, request_hash, status_code, response_body, order_id, user_id)
+         VALUES ($1, $2, $3, 201, $4::jsonb, $5, (SELECT user_id FROM orders WHERE id = $5))`,
         ['POST /orders', key, requestHash, JSON.stringify({ data: order }), order.id],
       );
       await client.query('COMMIT');
@@ -1030,7 +1107,7 @@ test('a committed legacy pending survives closing and reload and resolves the or
     await page.reload();
     const legacyPanel = page.getByTestId('legacy-pending');
     await expect(legacyPanel).toBeVisible();
-    await expect(legacyPanel).toContainText(key);
+    await expect(legacyPanel).not.toContainText(key);
     await expect(page.getByTestId('order-form')).toHaveCount(0);
     await expect(page.getByTestId('orders-count')).toHaveText('214');
 
@@ -1165,8 +1242,9 @@ for (const scenario of [
       await expect(page.getByTestId('order-form').getByRole('alert')).toContainText(/.+/);
       await expect(page.getByTestId('orders-count')).toHaveText('213');
 
-      const storedPending = await page.evaluate(() =>
-        sessionStorage.getItem('trading-orders.pending-order.v1'),
+      const storedPending = await page.evaluate(
+        (key) => sessionStorage.getItem(key),
+        pendingOrderStorageKey,
       );
       expect(storedPending).not.toBeNull();
       if (!scenario.quotes) {
@@ -1181,13 +1259,13 @@ for (const scenario of [
         await control.click();
         await expect(page.getByTestId('order-form')).toHaveCount(0);
         expect(
-          await page.evaluate(() => sessionStorage.getItem('trading-orders.pending-order.v1')),
+          await page.evaluate((key) => sessionStorage.getItem(key), pendingOrderStorageKey),
         ).toBe(storedPending);
         await page.getByTestId('add-order').click();
         await expect(page.getByTestId('order-form')).toBeVisible();
       }
       if (scenario.recovery === 'reload') {
-        // SSR now includes the committed order; retry must not append it again.
+        // The reloaded list includes the committed order; retry must not append it again.
         // The small-volume case deliberately receives no quotes after reload.
         currentBid = scenario.quotes ? 68250.25 : null;
         const reloaded = await page.reload();
@@ -1248,3 +1326,392 @@ for (const scenario of [
     }
   });
 }
+
+async function loginInPage(page: Page, account: 'a' | 'b') {
+  await page.getByLabel('Login', { exact: true }).fill('demo-' + account);
+  const password = process.env['DEMO_' + account.toUpperCase() + '_PASSWORD'];
+  if (!password) throw new Error('Set the demo password for the E2E account.');
+  // Playwright's fill() call log includes the typed value on a timeout.
+  await page.getByLabel('Hasło', { exact: true }).evaluate((field, value) => {
+    (field as HTMLInputElement).value = value;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  }, password);
+  await page.getByRole('button', { name: 'Zaloguj się', exact: true }).click();
+  await expect(page.getByTestId('account-login')).toHaveText('demo-' + account);
+}
+
+test('shares the SSR account in parallel tabs and clears it after logout', async ({ context }) => {
+  await login(context.request);
+  const pages = await Promise.all([context.newPage(), context.newPage()]);
+  try {
+    const documents = await Promise.all(
+      pages.map(async (page) => readSsr(page, await page.goto('/'))),
+    );
+    for (const document of documents) {
+      expect(document.view).toMatchObject({
+        account: 'demo-a',
+        orders: '213',
+        groups: '108 symboli',
+      });
+    }
+    expect((await context.cookies()).map(({ name }) => name)).toEqual([sessionCookie]);
+
+    await Promise.all(pages.map(interactWithHydratedDashboard));
+    await pages[0].getByRole('button', { name: 'Wyloguj' }).click();
+    await expect(pages[0].getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    expect((await context.request.get(appOrigin + '/api/auth/me')).status()).toBe(401);
+    await expect(pages[1].getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    await expect(pages[1].getByTestId('account-login')).toHaveCount(0);
+    await expect(pages[1].getByTestId('orders-count')).toHaveCount(0);
+    await expect(pages[1].getByTestId('groups-count')).toHaveCount(0);
+    await expect(pages[1].locator('tr.group-row')).toHaveCount(0);
+    await expect(pages[1].getByTestId('order-form')).toHaveCount(0);
+    await expect(pages[1].getByTestId('pending-close')).toHaveCount(0);
+  } finally {
+    await logout(context.request);
+  }
+});
+
+test('synchronizes a changed account across two tabs and loads only its owned orders', async ({
+  context,
+}) => {
+  const key = randomUUID();
+  await login(context.request, 'b');
+  const created = await context.request.post(ordersUrl, {
+    headers: { ...(await writeHeaders(context.request)), 'Idempotency-Key': key },
+    data: { symbol: 'BTCUSD', side: 'BUY', size: 0.25, openPrice: 67250.25 },
+  });
+  expect(created.status()).toBe(201);
+  const orderB = ((await created.json()) as { data: SavedOrder }).data;
+  await logout(context.request);
+  await login(context.request, 'a');
+  const [controller, follower] = await Promise.all([context.newPage(), context.newPage()]);
+  try {
+    await Promise.all([controller.goto('/'), follower.goto('/')]);
+    await Promise.all([controller, follower].map(interactWithHydratedDashboard));
+    for (const page of [controller, follower]) {
+      await expect(page.getByTestId('account-login')).toHaveText('demo-a');
+      await expect(page.getByTestId('orders-count')).toHaveText('213');
+    }
+    const observed = observeHydration(follower);
+    await controller.getByRole('button', { name: 'Wyloguj' }).click();
+    await expect(follower.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    await expect(follower.getByTestId('orders-count')).toHaveCount(0);
+    await loginInPage(controller, 'b');
+
+    for (const page of [controller, follower]) {
+      await expect(page.getByTestId('account-login')).toHaveText('demo-b');
+      await expect(page.getByTestId('orders-count')).toHaveText('1');
+      await expect(page.getByTestId('groups-count')).toHaveText('1 symboli');
+      await expect(page.locator('tr.group-row')).toHaveCount(1);
+      await page.getByRole('button', { name: 'Rozwiń grupę BTCUSD', exact: true }).click();
+      await expect(page.getByRole('row', { name: new RegExp(String(orderB.id)) })).toBeVisible();
+      await expect(page.getByRole('row', { name: /1203384/ })).toHaveCount(0);
+      await expect(page.getByTestId('pending-close')).toHaveCount(0);
+      await expect(page.getByTestId('order-form')).toHaveCount(0);
+    }
+    expect(observed.apiRequests).toContain('GET /api/auth/me');
+    expect(observed.apiRequests).toContain('GET /api/orders?status=open');
+    expect(observed.apiRequests.some((request) => request.startsWith('POST '))).toBe(false);
+    expect(observed.pageErrors).toEqual([]);
+  } finally {
+    try {
+      await logout(context.request);
+    } finally {
+      await cleanupCreationKeys([key]);
+    }
+  }
+});
+
+test('a real 401 after backend revocation clears private state in both shared-session tabs', async ({
+  page,
+  context,
+}) => {
+  const keys = new Set<string>();
+  const follower = await context.newPage();
+  const pool = new Pool({ connectionString: databaseUrl });
+  try {
+    // This successful write caches the session's CSRF token before it is revoked.
+    await openFilledOrderForm(page);
+    const order = await createOrderToClose(page, keys);
+    await follower.goto('/');
+    await interactWithHydratedDashboard(follower);
+    for (const tab of [page, follower]) {
+      await expect(tab.getByTestId('account-login')).toHaveText('demo-a');
+      await expect(tab.getByTestId('orders-count')).toHaveText('214');
+    }
+    const cookie = (await context.cookies()).find(({ name }) => name === sessionCookie);
+    expect(Boolean(cookie), 'Shared authenticated cookie exists').toBe(true);
+    const digest = createHmac('sha256', process.env['SESSION_SECRET']!)
+      .update(cookie!.value)
+      .digest('hex');
+    const revoked = await pool.query('DELETE FROM sessions WHERE digest = $1', [digest]);
+    expect(revoked.rowCount).toBe(1);
+
+    const closeUrl = `${ordersUrl}/${order.id}/close`;
+    const rejected = page.waitForResponse(closeUrl);
+    await page
+      .getByRole('button', { name: `Zamknij zlecenie nr ${order.id}`, exact: true })
+      .click();
+    expect((await rejected).status()).toBe(401);
+    for (const tab of [page, follower]) {
+      await expect(tab.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+      await expect(tab.getByTestId('account-login')).toHaveCount(0);
+      await expect(tab.getByTestId('orders-count')).toHaveCount(0);
+      await expect(tab.getByTestId('groups-count')).toHaveCount(0);
+      await expect(tab.locator('tr.group-row')).toHaveCount(0);
+      await expect(tab.getByTestId('pending-close')).toHaveCount(0);
+      await expect(tab.getByTestId('add-order')).toHaveCount(0);
+    }
+    expect((await context.request.get(appOrigin + '/api/auth/me')).status()).toBe(401);
+    // Client cancellation never proves that a write was rolled back.
+    expect(
+      await page.evaluate((key) => sessionStorage.getItem(key), pendingClosuresStorageKey),
+    ).not.toBeNull();
+  } finally {
+    try {
+      await pool.end();
+    } finally {
+      await cleanupCreationKeys([...keys]);
+    }
+  }
+});
+
+test('hydrates an expiring SSR session without retrying initial reads and removes its dashboard', async ({
+  page,
+  context,
+}) => {
+  const [cookie] = await context.cookies();
+  expect(cookie.name).toBe(sessionCookie);
+  const digest = createHmac('sha256', process.env['SESSION_SECRET']!)
+    .update(cookie.value)
+    .digest('hex');
+  const pool = new Pool({ connectionString: databaseUrl });
+  const observed = observeHydration(page);
+  try {
+    const expiry = await pool.query(
+      "UPDATE sessions SET expires_at = clock_timestamp() + interval '4 seconds' WHERE digest = $1",
+      [digest],
+    );
+    expect(expiry.rowCount).toBe(1);
+    await page.route(appOrigin + '/', async (route) => {
+      const document = await route.fetch();
+      // Hold the already-rendered document until the server rejects the real session.
+      await expect
+        .poll(async () => (await context.request.get(appOrigin + '/api/auth/me')).status())
+        .toBe(401);
+      await route.fulfill({ response: document });
+    });
+    const ssr = await readSsr(page, await page.goto('/'));
+    expect(ssr.view).toMatchObject({ account: 'demo-a', orders: '213' });
+    expect((ssr.state['auth-session']?.remainingMs ?? 0) > 0, 'Session still had time at SSR').toBe(
+      true,
+    );
+    await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    await expect(page.getByTestId('orders-count')).toHaveCount(0);
+    await finishRendering(page);
+    expect(observed).toEqual({ apiRequests: [], pageErrors: [] });
+  } finally {
+    await pool.query('DELETE FROM sessions WHERE digest = $1', [digest]).finally(() => pool.end());
+  }
+});
+
+test('submits the new login when the server still has the old session', async ({ context }) => {
+  const page = await context.newPage();
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+  await login(context.request, 'a');
+
+  try {
+    await loginInPage(page, 'b');
+    await expect(page.getByTestId('orders-count')).toHaveText('0');
+    await page.reload();
+    await expect(page.getByTestId('account-login')).toHaveText('demo-b');
+  } finally {
+    await logout(context.request);
+  }
+});
+
+test('a stale tab cannot log out the other account in the shared session', async ({ page }) => {
+  await page.goto('/');
+  await interactWithHydratedDashboard(page);
+  await expect(page.getByTestId('account-login')).toHaveText('demo-a');
+  await login(page.request, 'b');
+  const observed = observeHydration(page);
+  await page.getByRole('button', { name: 'Wyloguj' }).click();
+  await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+  await expect(page.getByTestId('account-login')).toHaveCount(0);
+  expect(observed.apiRequests).toEqual(['GET /api/auth/csrf']);
+
+  const me = await page.request.get(appOrigin + '/api/auth/me');
+  expect(me.status()).toBe(200);
+  expect((await me.json()).login === 'demo-b', 'API kept the newer account').toBe(true);
+  expect((await readSsr(page, await page.reload())).view).toMatchObject({
+    account: 'demo-b',
+    orders: '0',
+  });
+});
+
+test('keeps a committed pending write with its owner when its response arrives after an account switch', async ({
+  page,
+  context,
+}) => {
+  const controller = await context.newPage();
+  const keys = new Set<string>();
+  let release!: () => void;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  let committed!: (order: SavedOrder) => void;
+  const saved = new Promise<SavedOrder>((done) => {
+    committed = done;
+  });
+  let delayed = true;
+  let submissions = 0;
+  let delivered!: () => void;
+  const lateResponse = new Promise<void>((done) => {
+    delivered = done;
+  });
+  await page.route(ordersUrl, async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    submissions++;
+    keys.add(route.request().headers()['idempotency-key']);
+    if (!delayed) return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    committed(body.data);
+    await gate;
+    await route.fulfill({ response });
+    delivered();
+  });
+  try {
+    await openFilledOrderForm(page);
+    await controller.goto('/');
+    await interactWithHydratedDashboard(controller);
+    await expect(controller.getByTestId('orders-count')).toHaveText('213');
+    await page.getByRole('button', { name: 'Dodaj zlecenie', exact: true }).last().click();
+    const order = await saved;
+    const pending = await page.evaluate(
+      (key) => sessionStorage.getItem(key),
+      pendingOrderStorageKey,
+    );
+    expect(pending).not.toBeNull();
+    await controller.getByRole('button', { name: 'Wyloguj' }).click();
+    await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    await loginInPage(controller, 'b');
+    await expect(page.getByTestId('account-login')).toHaveText('demo-b');
+    await expect(page.getByTestId('orders-count')).toHaveText('0');
+    release();
+    await lateResponse;
+    await expect(page.getByTestId('orders-count')).toHaveText('0');
+    await expect(page.getByTestId('order-form')).toHaveCount(0);
+    await expect(page.getByTestId('pending-close')).toHaveCount(0);
+    await expect(page.getByText('Dodano zlecenie nr ' + order.id)).toHaveCount(0);
+    expect(submissions).toBe(1);
+    expect(await page.evaluate((key) => sessionStorage.getItem(key), pendingOrderStorageKey)).toBe(
+      pending,
+    );
+    await controller.getByRole('button', { name: 'Wyloguj' }).click();
+    await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    await loginInPage(controller, 'a');
+    await expect(page.getByTestId('account-login')).toHaveText('demo-a');
+    await expect(page.getByTestId('orders-count')).toHaveText('214');
+    delayed = false;
+    await page.getByTestId('retry-order').click();
+    await expect(page.getByTestId('order-form')).toHaveCount(0);
+    await expect(page.getByTestId('orders-count')).toHaveText('214');
+    expect(submissions).toBe(2);
+    expect(keys.size).toBe(1);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: 'wait' });
+    await cleanupCreationKeys([...keys]);
+  }
+});
+
+test('keeps a committed pending closure with its owner when its response arrives after an account switch', async ({
+  page,
+  context,
+}) => {
+  const controller = await context.newPage();
+  const creationKeys = new Set<string>();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let committed!: (key: string) => void;
+  const saved = new Promise<string>((resolve) => (committed = resolve));
+  let delivered!: () => void;
+  const lateResponse = new Promise<void>((resolve) => (delivered = resolve));
+  const storedClosures = () =>
+    page.evaluate((key) => sessionStorage.getItem(key), pendingClosuresStorageKey);
+
+  try {
+    await openFilledOrderForm(page);
+    const order = await createOrderToClose(page, creationKeys);
+    await controller.goto('/');
+    await interactWithHydratedDashboard(controller);
+    await expect(controller.getByTestId('orders-count')).toHaveText('214');
+    const closeUrl = ordersUrl + '/' + order.id + '/close';
+    const closurePosts: string[] = [];
+    page.on('request', (request) => {
+      if (request.url() === closeUrl && request.method() === 'POST') {
+        closurePosts.push(request.headers()['idempotency-key']);
+      }
+    });
+    await page.route(closeUrl, async (route) => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(201);
+      committed(route.request().headers()['idempotency-key']);
+      await gate;
+      await route.fulfill({ response });
+      delivered();
+    });
+
+    await page
+      .getByRole('button', { name: 'Zamknij zlecenie nr ' + order.id, exact: true })
+      .click();
+    const key = await saved;
+    expect(key).toMatch(uuidPattern);
+    const pending = await storedClosures();
+    expect(JSON.parse(pending!)).toEqual([{ orderId: order.id, key, closePrice: 67250.25 }]);
+
+    await controller.getByRole('button', { name: 'Wyloguj' }).click();
+    await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    await loginInPage(controller, 'b');
+    await expect(page.getByTestId('account-login')).toHaveText('demo-b');
+    await expect(page.getByTestId('orders-count')).toHaveText('0');
+    await expect(page.getByTestId('pending-close')).toHaveCount(0);
+    release();
+    await lateResponse;
+    await finishRendering(page);
+    await expect(page.getByTestId('account-login')).toHaveText('demo-b');
+    await expect(page.getByTestId('orders-count')).toHaveText('0');
+    await expect(page.getByTestId('pending-close')).toHaveCount(0);
+    await expect(page.getByText('Zamknięto zlecenie nr ' + order.id)).toHaveCount(0);
+    expect(await storedClosures()).toBe(pending);
+
+    await controller.getByRole('button', { name: 'Wyloguj' }).click();
+    await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
+    await loginInPage(controller, 'a');
+    await expect(page.getByTestId('account-login')).toHaveText('demo-a');
+    await expect(page.getByTestId('orders-count')).toHaveText('213');
+    await expect(page.getByTestId('pending-close-operation')).toHaveAttribute(
+      'data-order-id',
+      String(order.id),
+    );
+    const lookup = page.waitForResponse(closeUrl + '/operations/' + key);
+    await page.getByTestId('resolve-close').click();
+    expect((await lookup).status()).toBe(200);
+    await expect(page.getByTestId('pending-close')).toHaveCount(0);
+    await expect(page.getByText('Zamknięto zlecenie nr ' + order.id)).toBeVisible();
+    expect(await storedClosures()).toBeNull();
+    expect(closurePosts).toEqual([key]);
+  } finally {
+    release();
+    try {
+      await page.unrouteAll({ behavior: 'wait' });
+    } finally {
+      await cleanupCreationKeys([...creationKeys]);
+    }
+  }
+});

@@ -1,3 +1,4 @@
+import { signIn } from './support/auth.mjs';
 import 'reflect-metadata';
 import 'dotenv/config';
 import assert from 'node:assert/strict';
@@ -7,11 +8,10 @@ import process from 'node:process';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { URL } from 'node:url';
-import { NestFactory } from '@nestjs/core';
 import pg from 'pg';
 import { ApiErrorCode } from '../../dist/api/contracts/api-error-code.js';
 import { createPrismaClient } from '../../dist/api/prisma/client.js';
-import { AppModule } from '../../dist/api/src/app.module.js';
+import { createApi } from '../../dist/api/src/create-api.js';
 import { assertLocalTestDatabase } from './support/database-safety.mjs';
 
 const originalOrders = JSON.parse(
@@ -23,10 +23,11 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
   let app;
   let baseUrl;
   let prisma;
+  let session;
   const originalDatabaseUrl = process.env['DATABASE_URL'];
 
   async function startApi() {
-    app = await NestFactory.create(AppModule, { logger: false, abortOnError: false });
+    app = await createApi({ logger: false, abortOnError: false });
     await app.listen(0, '127.0.0.1');
     baseUrl = await app.getUrl();
   }
@@ -37,10 +38,16 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
     process.env['DATABASE_URL'] = databaseUrl.href;
     prisma = createPrismaClient();
     await startApi();
+    session = await signIn(baseUrl);
   });
 
   after(async () => {
     try {
+      if (session)
+        await globalThis.fetch(baseUrl + '/auth/logout', {
+          method: 'POST',
+          headers: session.headers,
+        });
       await app?.close();
       await prisma?.$disconnect();
     } finally {
@@ -51,11 +58,13 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
 
   async function request(path, { body, rawBody, key, expectedStatus = 200 } = {}) {
     const response = await globalThis.fetch(`${baseUrl}${path}`, {
+      headers: session.headers,
       ...(body !== undefined || rawBody !== undefined
         ? {
             method: 'POST',
             body: rawBody ?? JSON.stringify(body),
             headers: {
+              ...session.headers,
               'content-type': 'application/json',
               ...(key === null ? {} : { 'idempotency-key': key ?? randomUUID() }),
             },
@@ -168,7 +177,7 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
       const key = randomUUID();
       const first = await close(order.id, 68000.25, key);
       const saved = await prisma.orderClosureOperation.findUniqueOrThrow({
-        where: { scope_key: { scope, key } },
+        where: { userId_scope_key: { userId: session.user.id, scope, key } },
       });
       assert.equal(saved.statusCode, 201);
       assert.deepEqual(saved.responseBody, first);
@@ -191,19 +200,19 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
     });
   });
 
-  it('rejects a reused close key for a different price or order, including a nonexistent order', async () => {
+  it('rejects a reused close key for a different price or order, and hides a nonexistent order', async () => {
     await withOrders(async ([first, second]) => {
       const key = randomUUID();
       const original = await close(first.id, 68000.25, key);
       for (const [id, price] of [
         [first.id, 68001],
         [second.id, 68000.25],
-        [Number.MAX_SAFE_INTEGER, 68000.25],
       ]) {
         const conflict = await close(id, price, key, 409);
         assert.equal(conflict.code, ApiErrorCode.IdempotencyKeyReused);
       }
       assert.deepEqual(await close(first.id, 68000.25, key), original);
+      await close(Number.MAX_SAFE_INTEGER, 68000.25, key, 404);
       await request(`/orders/${second.id}/close/operations/${key}`, { expectedStatus: 404 });
       assert.equal(await prisma.orderClosure.count({ where: { orderId: BigInt(second.id) } }), 0);
     }, 2);
@@ -344,7 +353,11 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
         keys.map(async (key, index) => {
           const response = await globalThis.fetch(`${baseUrl}/orders/${order.id}/close`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', 'idempotency-key': key },
+            headers: {
+              ...session.headers,
+              'content-type': 'application/json',
+              'idempotency-key': key,
+            },
             body: JSON.stringify({ closePrice: 68000.25 + index }),
             signal: globalThis.AbortSignal.timeout(5000),
           });
@@ -373,7 +386,12 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
   it('enforces the foreign key and one-closure rule even for writes outside HTTP', async () => {
     await assert.rejects(
       prisma.orderClosure.create({
-        data: { orderId: BigInt(Number.MAX_SAFE_INTEGER), closePrice: 1, closeTime: new Date() },
+        data: {
+          userId: session.user.id,
+          orderId: BigInt(Number.MAX_SAFE_INTEGER),
+          closePrice: 1,
+          closeTime: new Date(),
+        },
       }),
       (error) => error.code === 'P2003',
     );
@@ -381,7 +399,12 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
       await close(order.id);
       await assert.rejects(
         prisma.orderClosure.create({
-          data: { orderId: BigInt(order.id), closePrice: 1, closeTime: new Date() },
+          data: {
+            userId: session.user.id,
+            orderId: BigInt(order.id),
+            closePrice: 1,
+            closeTime: new Date(),
+          },
         }),
         (error) => error.code === 'P2002',
       );

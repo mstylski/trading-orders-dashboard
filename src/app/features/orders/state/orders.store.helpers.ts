@@ -39,7 +39,7 @@ export function readPendingClosures(value: unknown): readonly PendingClosure[] |
 
 export interface LegacyPendingOrder {
   readonly key: string;
-  readonly request: CreateOrderRequest & { readonly openTime: number };
+  readonly request: CreateOrderRequest & { readonly openTime?: number };
 }
 
 export function readLegacyPending(value: unknown): LegacyPendingOrder | null {

@@ -6,7 +6,12 @@ import { appConfig } from '../../app.config';
 import { ordersDataConfig } from './data/orders-data.config';
 import { FakeSocket, testData } from './testing/fixtures';
 import { QUOTE_SOCKET_FACTORY } from './data/quote-socket';
-import { PENDING_CLOSURES_STORAGE_KEY, PENDING_ORDER_STORAGE_KEY } from './state/orders.store';
+import { legacyOrderKey } from './state/pending-storage';
+import {
+  testAuth,
+  PENDING_CLOSURES_STORAGE_KEY,
+  PENDING_ORDER_STORAGE_KEY,
+} from './testing/fixtures';
 import { Order } from './models/order.models';
 import { isOrder } from './data/order.guards';
 import { closeOrderErrorLabel } from './components/order-labels';
@@ -20,11 +25,13 @@ describe('Dashboard integration', () => {
   beforeEach(() => {
     sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
     sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    sessionStorage.removeItem(legacyOrderKey);
     backendOrders = testData.orders;
     socket = new FakeSocket();
     TestBed.configureTestingModule({
       imports: [OrdersPage],
       providers: [
+        testAuth,
         ...appConfig.providers,
         provideHttpClientTesting(),
         { provide: QUOTE_SOCKET_FACTORY, useValue: () => socket },
@@ -39,6 +46,7 @@ describe('Dashboard integration', () => {
     http.verify();
     sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
     sessionStorage.removeItem(PENDING_CLOSURES_STORAGE_KEY);
+    sessionStorage.removeItem(legacyOrderKey);
   });
 
   async function loadWithoutQuotes(): Promise<void> {
@@ -126,7 +134,7 @@ describe('Dashboard integration', () => {
       openTime: 1750444222123,
     };
     const stored = JSON.stringify({ key, request });
-    sessionStorage.setItem(PENDING_ORDER_STORAGE_KEY, stored);
+    sessionStorage.setItem(legacyOrderKey, stored);
     async function recreate(): Promise<void> {
       socket = new FakeSocket();
       fixture = TestBed.createComponent(OrdersPage);
@@ -135,16 +143,16 @@ describe('Dashboard integration', () => {
       await load();
     }
     await recreate();
-    expect(element.querySelector('[data-testid=legacy-pending]')?.textContent).toContain(key);
+    expect(element.querySelector('[data-testid=legacy-pending]')?.textContent).not.toContain(key);
     expect(element.querySelector('app-order-form')).toBeNull();
     await click('[aria-label="Zamknij formularz"]');
-    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
+    expect(sessionStorage.getItem(legacyOrderKey)).toBe(stored);
     await click('[data-testid=add-order]');
     expect(element.querySelector('[data-testid=legacy-pending]')).not.toBeNull();
     expect(element.querySelector('app-order-form')).toBeNull();
     fixture.destroy();
     await recreate();
-    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(stored);
+    expect(sessionStorage.getItem(legacyOrderKey)).toBe(stored);
     await click('[data-testid=legacy-pending] .button.primary');
     const lookup = http.expectOne({
       method: 'GET',
@@ -154,7 +162,7 @@ describe('Dashboard integration', () => {
     flushSnapshot();
     await fixture.whenStable();
     expect(element.querySelector('[data-testid=legacy-pending]')).toBeNull();
-    expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
+    expect(sessionStorage.getItem(legacyOrderKey)).toBeNull();
     expect(element.querySelector('[data-testid=orders-count]')?.textContent).toBe('3');
     expect([...element.querySelectorAll('.order-id')].map((row) => row.textContent)).not.toContain(
       '91',

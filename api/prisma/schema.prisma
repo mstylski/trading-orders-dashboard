@@ -27,20 +27,46 @@ model Instrument {
   @@map("instruments")
 }
 
+model User {
+  id                Int                     @id @default(autoincrement())
+  login             String                  @unique
+  passwordHash      String                  @map("password_hash")
+  orders            Order[]
+  creations         OrderCreation[]
+  closureOperations OrderClosureOperation[]
+  sessions          Session[]
+
+  @@map("users")
+}
+
+model Session {
+  digest    String   @id
+  csrfToken String   @map("csrf_token")
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+  userId    Int?     @map("user_id")
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
 model Order {
+  userId       Int            @map("user_id")
+  user         User           @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   id           BigInt         @id @default(autoincrement())
   // Preserve the original dashboard order; new orders sort before the snapshot.
-  displayOrder Int?            @map("display_order")
-  symbol       String          @db.Text
-  side         String          @db.Text
-  size         Decimal         @db.Decimal
-  openPrice    Decimal         @map("open_price") @db.Decimal
-  openTime     DateTime        @map("open_time") @db.Timestamptz(6)
-  swap         Decimal         @db.Decimal
-  instrument   Instrument      @relation(fields: [symbol], references: [symbol], onDelete: Restrict, onUpdate: Restrict, map: "orders_instrument_fk")
+  displayOrder Int?           @map("display_order")
+  symbol       String         @db.Text
+  side         String         @db.Text
+  size         Decimal        @db.Decimal
+  openPrice    Decimal        @map("open_price") @db.Decimal
+  openTime     DateTime       @map("open_time") @db.Timestamptz(6)
+  swap         Decimal        @db.Decimal
+  instrument   Instrument     @relation(fields: [symbol], references: [symbol], onDelete: Restrict, onUpdate: Restrict, map: "orders_instrument_fk")
   creation     OrderCreation?
   closure      OrderClosure?
 
+  @@unique([userId, id])
   @@index([symbol], map: "orders_symbol_idx")
   @@map("orders")
 }
@@ -48,40 +74,48 @@ model Order {
 // Successful results remain replayable for the lifetime of the order.
 // Nullable fields are filled before the reserving transaction can commit.
 model OrderCreation {
+  userId       Int     @map("user_id")
+  user         User    @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   scope        String  @db.Text
   key          String  @db.Uuid
   requestHash  String  @map("request_hash") @db.Text
   statusCode   Int?    @map("status_code") @db.SmallInt
   responseBody Json?   @map("response_body") @db.JsonB
-  orderId      BigInt? @unique(map: "order_creations_order_id_key") @map("order_id")
-  order        Order?  @relation(fields: [orderId], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "order_creations_order_fk")
+  orderId      BigInt? @map("order_id")
+  order        Order?  @relation(fields: [userId, orderId], references: [userId, id], onDelete: Cascade, onUpdate: Restrict, map: "order_creations_order_fk")
 
-  @@id([scope, key])
+  @@id([userId, scope, key])
+  @@unique([userId, orderId])
   @@map("order_creations")
 }
 
 // Presence of this row is the sole source of truth for a closed order.
 // Its primary key also guarantees that the entire volume closes at most once.
 model OrderClosure {
+  userId     Int                    @map("user_id")
   orderId    BigInt                 @id @map("order_id")
   closePrice Decimal                @map("close_price") @db.Decimal
   closeTime  DateTime               @map("close_time") @db.Timestamptz(6)
-  order      Order                  @relation(fields: [orderId], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "order_closures_order_fk")
+  order      Order                  @relation(fields: [userId, orderId], references: [userId, id], onDelete: Cascade, onUpdate: Restrict, map: "order_closures_order_fk")
   operation  OrderClosureOperation?
 
+  @@unique([userId, orderId])
   @@map("order_closures")
 }
 
 // As with creation, no incomplete reservation is committed.
 model OrderClosureOperation {
+  userId       Int           @map("user_id")
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   scope        String        @db.Text
   key          String        @db.Uuid
   requestHash  String        @map("request_hash") @db.Text
   statusCode   Int?          @map("status_code") @db.SmallInt
   responseBody Json?         @map("response_body") @db.JsonB
-  orderId      BigInt?       @unique(map: "order_closure_operations_order_id_key") @map("order_id")
-  closure      OrderClosure? @relation(fields: [orderId], references: [orderId], onDelete: Cascade, onUpdate: Restrict, map: "order_closure_operations_closure_fk")
+  orderId      BigInt?       @map("order_id")
+  closure      OrderClosure? @relation(fields: [userId, orderId], references: [userId, orderId], onDelete: Cascade, onUpdate: Restrict, map: "order_closure_operations_closure_fk")
 
-  @@id([scope, key])
+  @@id([userId, scope, key])
+  @@unique([userId, orderId])
   @@map("order_closure_operations")
 }

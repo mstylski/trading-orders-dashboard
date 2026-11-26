@@ -104,21 +104,27 @@ async function startApi(databaseUrl) {
   }
 }
 
-async function get(baseUrl, path, signal = globalThis.AbortSignal.timeout(requestDeadline)) {
+async function get(
+  baseUrl,
+  path,
+  signal = globalThis.AbortSignal.timeout(requestDeadline),
+  headers = {},
+) {
   // Isolate database shutdown from HTTP's separate keep-alive idle timeout.
   const response = await globalThis.fetch(`${baseUrl}${path}`, {
     signal,
-    headers: { connection: 'close' },
+    headers: { connection: 'close', ...headers },
   });
   return { status: response.status, body: await response.json() };
 }
 
-async function postOrder(baseUrl, body) {
+async function postOrder(baseUrl, body, headers = {}) {
   const response = await globalThis.fetch(`${baseUrl}/orders`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       'idempotency-key': randomUUID(),
+      ...headers,
       connection: 'close',
     },
     body: JSON.stringify(body),
@@ -182,7 +188,7 @@ describe('Database deadlines (real TCP server, real PostgreSQL and real NestJS p
   );
 
   it(
-    'returns generic 5xx for PostgreSQL routes and validates requests without a database',
+    'returns generic 5xx for database reads and checks authentication before private validation',
     { timeout: 15000 },
     async () => {
       // Allocate/release a loopback port; never stop or reconfigure the real database.
@@ -195,30 +201,20 @@ describe('Database deadlines (real TCP server, real PostgreSQL and real NestJS p
       try {
         assertDatabaseFailure(await get(api.baseUrl, '/instruments'));
         assertDatabaseFailure(await get(api.baseUrl, '/contract-types'));
-        assertDatabaseFailure(await get(api.baseUrl, '/orders'));
-        assertDatabaseFailure(await get(api.baseUrl, '/orders?status=open'));
+        // Looking up a presented session requires the unavailable database.
+        const headers = { cookie: 'trading.sid=' + 'x'.repeat(43) };
+        for (const path of ['/orders', '/orders?status=open', '/orders?status=closed']) {
+          assertDatabaseFailure(await get(api.baseUrl, path, undefined, headers));
+        }
         assertDatabaseFailure(
-          await postOrder(api.baseUrl, {
-            symbol: 'BTCUSD',
-            side: 'BUY',
-            size: 1.5,
-            openPrice: 67250.25,
-          }),
+          await postOrder(
+            api.baseUrl,
+            { symbol: 'BTCUSD', side: 'BUY', size: 1, openPrice: 10 },
+            headers,
+          ),
         );
-        const invalidOrder = await postOrder(api.baseUrl, { symbol: 'BTCUSD', size: 0 });
-        assert.equal(invalidOrder.status, 400);
-        assert.equal(invalidOrder.body.statusCode, 400);
-        assert.equal(invalidOrder.body.error, 'Bad Request');
-        assert(Array.isArray(invalidOrder.body.message));
-        assertDatabaseFailure(await get(api.baseUrl, '/orders?status=closed'));
-        assert.deepEqual(await get(api.baseUrl, '/orders?status=invalid'), {
-          status: 400,
-          body: {
-            statusCode: 400,
-            message: 'status must be open or closed',
-            error: 'Bad Request',
-          },
-        });
+        assert.equal((await postOrder(api.baseUrl, { symbol: 'BTCUSD', size: 0 })).status, 401);
+        assert.equal((await get(api.baseUrl, '/orders?status=invalid')).status, 401);
       } finally {
         await api.close();
       }
