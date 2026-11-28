@@ -123,8 +123,8 @@ export class OrdersApiService {
       );
   }
 
-  load(): Observable<OrdersData> {
-    const snapshot = this.server ? null : this.transfer.get(ordersStateKey, null);
+  load({ fresh = false } = {}): Observable<OrdersData> {
+    const snapshot = this.server || fresh ? null : this.transfer.get(ordersStateKey, null);
     if (snapshot) {
       this.transfer.remove(ordersStateKey);
       if ('error' in snapshot) {
@@ -135,7 +135,11 @@ export class OrdersApiService {
         });
       }
     }
-    const requestOptions = { timeout: 5_000, credentials: 'omit' } as const;
+    const requestOptions = {
+      timeout: 5_000,
+      credentials: 'omit',
+      ...(fresh ? { transferCache: false } : {}),
+    } as const;
     const load = forkJoin({
       orders: snapshot ? of(snapshot.orders) : this.loadOrders(),
       instruments: this.http.get<unknown>(`${this.baseUrl}/instruments`, requestOptions),

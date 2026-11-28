@@ -6,6 +6,8 @@ import { appConfig } from '../../app.config';
 import { ordersDataConfig } from './data/orders-data.config';
 import { FakeSocket, testData } from './testing/fixtures';
 import { QUOTE_SOCKET_FACTORY } from './data/quote-socket';
+import { ORDERS_CHANNEL_FACTORY } from './data/orders-channel';
+import { FakeOrdersChannelSocket } from './testing/orders-channel.fake';
 import { legacyOrderKey } from './state/pending-storage';
 import {
   testAuth,
@@ -35,6 +37,7 @@ describe('Dashboard integration', () => {
         ...appConfig.providers,
         provideHttpClientTesting(),
         { provide: QUOTE_SOCKET_FACTORY, useValue: () => socket },
+        { provide: ORDERS_CHANNEL_FACTORY, useValue: () => new FakeOrdersChannelSocket() },
       ],
     });
     fixture = TestBed.createComponent(OrdersPage);

@@ -30,6 +30,7 @@ import { InvalidPayloadError } from '../data/order.guards';
 import { isRecord } from '../../../shared/util/type-guards';
 import { AuthService } from '../../../core/auth.service';
 import { QuotesService } from '../data/quotes.service';
+import { OrdersChannel, ORDERS_SYNC_CONFIG } from '../data/orders-channel';
 import { applyQuotes, buildContractSizes, prepareOrderGroups } from '../domain/orders';
 import {
   AddOrderResult,
@@ -82,6 +83,17 @@ export class OrdersStore {
   readonly hasLegacyClosures = computed(() => this.legacyClosureState().length > 0);
   private readonly api = inject(OrdersApiService);
   private readonly quoteService = inject(QuotesService);
+  private readonly channel = inject(OrdersChannel);
+  private readonly syncConfig = inject(ORDERS_SYNC_CONFIG);
+  private releaseChannel?: () => void;
+  private syncTimer?: ReturnType<typeof setTimeout>;
+  private refreshInFlight = false;
+  private refreshRequested = false;
+  private refreshWaiters: ReplaySubject<boolean>[] = [];
+  private activeRefreshWaiters: ReplaySubject<boolean>[] = [];
+  readonly synchronizationError = signal(false);
+  readonly synchronizing = signal(false);
+  readonly ordersConnectionStatus = this.channel.status;
   private readonly destroyRef = inject(DestroyRef);
   private readonly browser = isPlatformBrowser(inject(PLATFORM_ID));
   private readonly pendingState = signal<PendingOrder | null>(null);
@@ -189,6 +201,14 @@ export class OrdersStore {
   private clearContext(): void {
     if (!this.active) return;
     this.active = false;
+    clearTimeout(this.syncTimer);
+    this.releaseChannel?.();
+    this.releaseChannel = undefined;
+    for (const waiter of [...this.refreshWaiters, ...this.activeRefreshWaiters]) waiter.complete();
+    this.refreshWaiters = [];
+    this.activeRefreshWaiters = [];
+    this.refreshRequested = false;
+    this.synchronizing.set(false);
     // Unsubscribing does not establish whether a backend write committed.
     // Keep its owner-scoped storage intact for recovery after signing back in.
     this.contextEnded.next();
@@ -255,16 +275,8 @@ export class OrdersStore {
   load(): void {
     if (!this.active) return;
     if (this.status() !== 'idle' && this.status() !== 'error') return;
-    const version = ++this.refreshVersion;
-    this.loadingState.set('loading');
-    this.errorState.set(null);
-    this.api
-      .load()
-      .pipe(takeUntil(this.contextEnded), takeUntilDestroyed(this.destroyRef))
-      .subscribe({
-        next: (data) => this.applyLoadedData(data, version),
-        error: (error: unknown) => this.handleLoadError(error),
-      });
+    this.refreshRequested = true;
+    this.runRefresh(true);
   }
 
   private applyLoadedData(data: OrdersData, version: number): void {
@@ -284,14 +296,87 @@ export class OrdersStore {
 
   private refreshOrders(): Observable<boolean> {
     return defer(() => {
-      const version = ++this.refreshVersion;
-      return this.api.loadOrders().pipe(
-        map((orders) => {
-          this.applyOrders(orders, version);
-          return true;
-        }),
-        catchError(() => of(false)),
-      );
+      if (!this.active) return EMPTY;
+      const waiter = new ReplaySubject<boolean>(1);
+      this.refreshWaiters.push(waiter);
+      this.refreshRequested = true;
+      clearTimeout(this.syncTimer);
+      this.syncTimer = undefined;
+      if (!this.refreshInFlight) this.runRefresh();
+      return waiter.asObservable();
+    });
+  }
+
+  // Called only after the browser consumed the transferred startup state.
+  startSynchronization(): void {
+    if (!this.browser || !this.active || this.releaseChannel) return;
+    this.releaseChannel = this.channel.start(this.owner, () => this.scheduleSynchronization());
+  }
+
+  retrySynchronization(): void {
+    if (!this.active) return;
+    this.scheduleSynchronization();
+    this.channel.retry();
+  }
+
+  private scheduleSynchronization(): void {
+    if (!this.active) return;
+    this.refreshRequested = true;
+    // Preserve a dirty flag during reads; ignoring these hints loses committed changes.
+    if (this.refreshInFlight || this.syncTimer !== undefined) return;
+    // The first hint fixes the deadline; later hints cannot starve the read.
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = undefined;
+      this.runRefresh();
+    }, this.syncConfig.coalesceMs);
+  }
+
+  private runRefresh(initial = false): void {
+    if (!this.active || this.refreshInFlight || !this.refreshRequested) return;
+    clearTimeout(this.syncTimer);
+    this.syncTimer = undefined;
+    this.refreshRequested = false;
+    this.refreshInFlight = true;
+    this.synchronizing.set(true);
+    const waiters = this.refreshWaiters;
+    this.refreshWaiters = [];
+    this.activeRefreshWaiters = waiters;
+    const version = ++this.refreshVersion;
+    // A failed startup has no validated dictionaries. Recover through the full
+    // initialization path, serialized with all other reads, using fresh HTTP data.
+    const initialize = this.status() !== 'ready';
+    if (initialize) {
+      this.loadingState.set('loading');
+      this.errorState.set(null);
+    }
+    const finish = (success: boolean) => {
+      this.refreshInFlight = false;
+      this.activeRefreshWaiters = [];
+      if (!this.active) return;
+      this.synchronizing.set(false);
+      this.synchronizationError.set(!success);
+      for (const waiter of waiters) {
+        waiter.next(success);
+        waiter.complete();
+      }
+      if (this.refreshRequested && !this.refreshInFlight) {
+        if (this.refreshWaiters.length) this.runRefresh();
+        else this.scheduleSynchronization();
+      }
+    };
+    const read = initialize
+      ? this.api.load({ fresh: !initial }).pipe(
+          map((data) => {
+            this.applyLoadedData(data, version);
+          }),
+        )
+      : this.api.loadOrders().pipe(map((orders) => this.applyOrders(orders, version)));
+    read.pipe(takeUntil(this.contextEnded), takeUntilDestroyed(this.destroyRef)).subscribe({
+      error: (error: unknown) => {
+        if (this.active && initialize) this.handleLoadError(error);
+        finish(false);
+      },
+      complete: () => finish(true),
     });
   }
 

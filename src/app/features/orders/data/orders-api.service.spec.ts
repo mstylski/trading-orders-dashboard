@@ -77,6 +77,22 @@ describe('OrdersApiService', () => {
     expect(result).toHaveBeenCalledWith(testData);
   });
 
+  it('bypasses private TransferState and public HTTP transfer caches during recovery', () => {
+    TestBed.inject(TransferState).set(ordersStateKey, { orders: [] });
+    const result = vi.fn();
+    api.load({ fresh: true }).subscribe(result);
+    const instruments = http.expectOne('/api/instruments');
+    const contracts = http.expectOne('/api/contract-types');
+    expect(instruments.request.transferCache).toBe(false);
+    expect(contracts.request.transferCache).toBe(false);
+    instruments.flush(testData.instruments);
+    contracts.flush(testData.contracts);
+    const orders = http.expectOne(openOrdersUrl);
+    expect(orders.request.transferCache).toBe(false);
+    orders.flush({ data: testData.orders });
+    expect(result).toHaveBeenCalledWith(testData);
+  });
+
   it('posts and resolves closures with distinct response status and without transfer caching the operation', () => {
     const closed = { ...testData.orders[0], closePrice: 111, closeTime: 1750444333000 };
     const next = vi.fn();

@@ -56,6 +56,7 @@ export class AuthService {
   private deadline = 0;
   private contextGeneration = 0;
   private authMutations = 0;
+  private reestablishAfterMutation?: number;
   private resumePending = false;
   private resumeAfterMutation?: () => void;
   readonly user = this.current.asReadonly();
@@ -198,6 +199,20 @@ export class AuthService {
 
   invalidateCsrf(generation = this.generation): void {
     if (this.isCurrent(generation)) this.token = undefined;
+  }
+
+  // Socket authentication rejection requires a new authoritative identity and token.
+  reestablish(): Observable<void> {
+    return defer(() => {
+      // Logout revokes the socket before its HTTP response arrives. Let the
+      // caller settle and broadcast its own result before checking that session.
+      if (this.authMutations) {
+        this.reestablishAfterMutation = this.generation;
+        return EMPTY;
+      }
+      this.replace(null);
+      return this.verifySession();
+    });
   }
 
   private fetchCsrf(): Observable<{ token: string; userId: number | null }> {
@@ -363,6 +378,14 @@ export class AuthService {
 
   private finishMutation(): void {
     --this.authMutations;
+    if (!this.authMutations && !this.destroyRef.destroyed) {
+      const generation = this.reestablishAfterMutation;
+      this.reestablishAfterMutation = undefined;
+      // A successful login/logout already established a new context. A failed
+      // mutation can still have committed, so verify only the unchanged context.
+      if (generation !== undefined && this.isCurrent(generation))
+        this.reestablish().pipe(takeUntilDestroyed(this.destroyRef)).subscribe();
+    }
     if (!this.authMutations && this.resumePending && !this.destroyRef.destroyed) {
       this.resumePending = false;
       this.resumeAfterMutation?.();

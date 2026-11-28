@@ -10,10 +10,22 @@ import { closureScope, orderAlreadyClosed, parseOrderId, replayClosure } from '.
 import { creationScope, replayCreation } from './order-creation';
 import { closedOrderSelect, orderSelect, toClosedOrder, toOrder } from './order.mapper';
 import { ClosedOrder, ClosureResult, CreationResult, Order } from './order.models';
+import { OrdersChangesService } from './orders-changes.service';
 
 @Injectable()
 export class OrdersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly changes: OrdersChangesService,
+  ) {}
+
+  private changed(userId: number): void {
+    try {
+      this.changes.publish(userId);
+    } catch {
+      /* A committed write stays successful. */
+    }
+  }
 
   // Resolve an existing operation without submitting its legacy payload or
   // changing the request hash. A missing record never authorizes a new write.
@@ -49,7 +61,7 @@ export class OrdersService {
     if (existing) return replayCreation(existing, requestHash);
 
     try {
-      return await this.prisma.client.$transaction(async (tx) => {
+      const result = await this.prisma.client.$transaction(async (tx) => {
         // The unique reservation blocks concurrent requests until this complete
         // transaction commits or rolls back. No pending reservation is committed.
         await tx.orderCreation.create({ data: { userId, scope: creationScope, key, requestHash } });
@@ -77,6 +89,8 @@ export class OrdersService {
         });
         return { statusCode: 201, body };
       });
+      this.changed(userId);
+      return result;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         // PostgreSQL has waited for the competing transaction. Read its durable
@@ -123,8 +137,9 @@ export class OrdersService {
     // historical and must remain identical after the order has become closed.
 
     const write = { entity: 'operation' as 'operation' | 'closure' | 'result' };
+    let changed = false;
     try {
-      return await this.prisma.client.$transaction(async (tx) => {
+      const result = await this.prisma.client.$transaction(async (tx) => {
         const row = await tx.order.findUnique({
           where: { userId_id: { userId, id: orderId } },
           select: orderSelect,
@@ -159,8 +174,11 @@ export class OrdersService {
           where,
           data: { orderId, statusCode: 201, responseBody: body },
         });
+        changed = true;
         return { statusCode: 201, body };
       });
+      if (changed) this.changed(userId);
+      return result;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         // A key conflict and an order conflict have different meanings. Inspect

@@ -5,6 +5,13 @@ import { TestBed } from '@angular/core/testing';
 import { AuthService, authStateKey } from './auth.service';
 import { ordersAuthInterceptor } from './orders-auth.interceptor';
 import { ordersStateKey } from '../features/orders/data/orders-api.service';
+import { OrdersChannel, ORDERS_CHANNEL_FACTORY } from '../features/orders/data/orders-channel';
+import { FakeOrdersChannelSocket } from '../features/orders/testing/orders-channel.fake';
+import { OrdersStore } from '../features/orders/state/orders.store';
+import { QuotesService } from '../features/orders/data/quotes.service';
+import { QUOTE_SOCKET_FACTORY } from '../features/orders/data/quote-socket';
+import { FakeSocket, testData } from '../features/orders/testing/fixtures';
+import { ORDERS_DATA_CONFIG, ordersDataConfig } from '../features/orders/data/orders-data.config';
 
 describe('Authentication', () => {
   function setup(platform: string) {
@@ -42,6 +49,101 @@ describe('Authentication', () => {
     const { user, response } = session('demo-a', 1, expiresAt);
     me.flush({ ...user, ignored: 'private' }, response);
   }
+
+  it('keeps coordinated HTTP synchronization after real session revalidation and persistent socket denial', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeOrdersChannelSocket[] = [];
+      TestBed.configureTestingModule({
+        providers: [
+          OrdersStore,
+          QuotesService,
+          { provide: ORDERS_DATA_CONFIG, useValue: ordersDataConfig },
+          { provide: QUOTE_SOCKET_FACTORY, useValue: () => new FakeSocket() },
+          {
+            provide: ORDERS_CHANNEL_FACTORY,
+            useValue: () => {
+              const socket = new FakeOrdersChannelSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          },
+        ],
+      });
+      const { auth, http } = setup('browser');
+      restore(auth, http, 301_000);
+      const first = TestBed.inject(OrdersStore);
+      first.startSynchronization();
+      http.expectOne('/api/auth/csrf').flush({ token: 'first', userId: 1 });
+      sockets[0].emit('connect_error', { data: { code: 'CSRF_INVALID' } });
+      expect(auth.user()).toBeNull();
+      http.expectOne('/api/auth/me').flush(session().user, session('demo-a', 1, 301_000).response);
+      const current = TestBed.runInInjectionContext(() => new OrdersStore());
+      current.startSynchronization();
+      http.expectOne('/api/auth/csrf').flush({ token: 'second', userId: 1 });
+      sockets[1].emit('connect_error', { data: { code: 'CSRF_INVALID' } });
+      expect(TestBed.inject(OrdersChannel).status()).toBe('auth-required');
+      vi.advanceTimersByTime(60_040);
+      http.expectOne('/api/orders?status=open').flush({ data: testData.orders });
+      http.expectOne('/api/instruments').flush(testData.instruments);
+      http.expectOne('/api/contract-types').flush(testData.contracts);
+      expect(current.status()).toBe('ready');
+      expect(first.status()).toBe('idle');
+      expect(auth.user()).toEqual(session().user);
+      http.expectNone('/api/auth/me');
+      expect(sockets).toHaveLength(2);
+      http.verify();
+    } finally {
+      TestBed.resetTestingModule();
+      vi.useRealTimers();
+    }
+  });
+
+  it('expires the real session on a recovery GET 401 and cancels dictionaries and channel timers', () => {
+    vi.useFakeTimers();
+    try {
+      const socket = new FakeOrdersChannelSocket();
+      TestBed.configureTestingModule({
+        providers: [
+          OrdersStore,
+          QuotesService,
+          { provide: ORDERS_DATA_CONFIG, useValue: ordersDataConfig },
+          { provide: QUOTE_SOCKET_FACTORY, useValue: () => new FakeSocket() },
+          { provide: ORDERS_CHANNEL_FACTORY, useValue: () => socket },
+        ],
+      });
+      const { auth, http } = setup('browser');
+      restore(auth, http, 301_000);
+      const store = TestBed.inject(OrdersStore);
+      store.load();
+      http.expectOne('/api/instruments').flush(testData.instruments);
+      http.expectOne('/api/contract-types').flush(testData.contracts);
+      http
+        .expectOne('/api/orders?status=open')
+        .flush({}, { status: 500, statusText: 'Unavailable' });
+      store.startSynchronization();
+      http.expectOne('/api/auth/csrf').flush({ token: 'csrf', userId: 1 });
+      socket.emit('connect');
+      vi.advanceTimersByTime(40);
+      const instruments = http.expectOne('/api/instruments');
+      const contracts = http.expectOne('/api/contract-types');
+      http
+        .expectOne('/api/orders?status=open')
+        .flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(auth.user()).toBeNull();
+      expect(store.status()).toBe('idle');
+      expect(instruments.cancelled && contracts.cancelled).toBe(true);
+      expect(socket.disconnected).toBe(true);
+      expect(socket.listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(180_000);
+      http.expectNone(() => true);
+      http.verify();
+    } finally {
+      TestBed.resetTestingModule();
+      vi.useRealTimers();
+    }
+  });
 
   it('resolves the current account on the server and transfers only its public DTO and lifetime', () => {
     const { auth, state, http } = setup('server');
@@ -228,12 +330,16 @@ describe('Authentication between tabs', () => {
     vi.unstubAllGlobals();
   });
 
-  function setup(platform = 'browser') {
+  function setup(platform = 'browser', orderSocket?: FakeOrdersChannelSocket) {
     TestBed.configureTestingModule({
       providers: [
         provideHttpClient(withInterceptors([ordersAuthInterceptor])),
         provideHttpClientTesting(),
         { provide: PLATFORM_ID, useValue: platform },
+        {
+          provide: ORDERS_CHANNEL_FACTORY,
+          useValue: () => orderSocket ?? new FakeOrdersChannelSocket(),
+        },
       ],
     });
     return {
@@ -302,6 +408,55 @@ describe('Authentication between tabs', () => {
       [{ type: 'session-changed' }],
       [{ type: 'session-changed' }],
     ]);
+    http.verify();
+  });
+
+  it('keeps its own logout alive when the server ends the order socket before the HTTP response', () => {
+    const socket = new FakeOrdersChannelSocket();
+    const { auth, http } = setup('browser', socket);
+    auth.initialize().subscribe();
+    me(http);
+    TestBed.inject(OrdersChannel).start(1, vi.fn());
+    http.expectOne('/api/auth/csrf').flush({ token: 'socket-token', userId: 1 });
+    socket.emit('connect');
+    const completed = vi.fn();
+    auth.logout().subscribe(completed);
+    http.expectOne('/api/auth/csrf').flush({ token: 'logout-token', userId: 1 });
+    const logout = http.expectOne('/api/auth/logout');
+    const generation = auth.generation;
+    socket.emit('orders.session-ended', { code: 'UNAUTHENTICATED' });
+    expect(logout.cancelled).toBe(false);
+    expect(socket.disconnected).toBe(true);
+    expect(socket.listeners.size).toBe(0);
+    expect(auth.generation).toBe(generation);
+    expect(completed).not.toHaveBeenCalled();
+    http.expectNone('/api/auth/me');
+    logout.flush(null, { status: 204, statusText: 'No Content' });
+    expect(completed).toHaveBeenCalledOnce();
+    expect(auth.user()).toBeNull();
+    expect(Channel.instances[0].postMessage.mock.calls).toEqual([[{ type: 'session-changed' }]]);
+    http.expectNone('/api/auth/me');
+    http.verify();
+  });
+
+  it('checks the ended socket session after an uncertain logout response settles', () => {
+    const socket = new FakeOrdersChannelSocket();
+    const { auth, http } = setup('browser', socket);
+    auth.initialize().subscribe();
+    me(http);
+    TestBed.inject(OrdersChannel).start(1, vi.fn());
+    http.expectOne('/api/auth/csrf').flush({ token: 'socket-token', userId: 1 });
+    socket.emit('connect');
+    const failed = vi.fn();
+    auth.logout().subscribe({ error: failed });
+    http.expectOne('/api/auth/csrf').flush({ token: 'logout-token', userId: 1 });
+    const logout = http.expectOne('/api/auth/logout');
+    socket.emit('orders.session-ended', { code: 'UNAUTHENTICATED' });
+    http.expectNone('/api/auth/me');
+    logout.flush({}, { status: 503, statusText: 'Unavailable' });
+    expect(failed).toHaveBeenCalledOnce();
+    http.expectOne('/api/auth/me').flush(null, { status: 401, statusText: 'Unauthorized' });
+    expect(auth.user()).toBeNull();
     http.verify();
   });
 

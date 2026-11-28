@@ -1,7 +1,7 @@
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
-import { PLATFORM_ID } from '@angular/core';
+import { DOCUMENT, PLATFORM_ID } from '@angular/core';
 import { Subject } from 'rxjs';
 import { ApiErrorCode } from '../../../../../api/contracts/api-error-code';
 import { ORDERS_DATA_CONFIG, ordersDataConfig } from '../data/orders-data.config';
@@ -16,6 +16,8 @@ import {
 import { isOrder } from '../data/order.guards';
 import { FakeSocket, testData } from '../testing/fixtures';
 import { QUOTE_SOCKET_FACTORY } from '../data/quote-socket';
+import { ORDERS_CHANNEL_FACTORY } from '../data/orders-channel';
+import { FakeOrdersChannelSocket } from '../testing/orders-channel.fake';
 import { OrdersStore } from './orders.store';
 import {
   legacyOrderKey,
@@ -35,6 +37,7 @@ describe('OrdersStore', () => {
   let sockets: FakeSocket[];
   let authChanges: Subject<void>;
   let owner: number;
+  let orderSocket: FakeOrdersChannelSocket;
   const input: NewOrder = {
     symbol: 'BTCUSD',
     side: 'BUY',
@@ -58,6 +61,7 @@ describe('OrdersStore', () => {
 
   function configureStore(): void {
     sockets = [];
+    orderSocket = new FakeOrdersChannelSocket();
     authChanges = new Subject<void>();
     owner = 1;
     const createSocket = () => {
@@ -81,6 +85,7 @@ describe('OrdersStore', () => {
         QuotesService,
         { provide: ORDERS_DATA_CONFIG, useValue: ordersDataConfig },
         { provide: QUOTE_SOCKET_FACTORY, useValue: createSocket },
+        { provide: ORDERS_CHANNEL_FACTORY, useValue: () => orderSocket },
       ],
     });
     store = TestBed.inject(OrdersStore);
@@ -118,6 +123,239 @@ describe('OrdersStore', () => {
     if (!isOrder(order)) return;
     refresh([...store.orders().filter((item) => item.id !== order.id), order]);
   }
+
+  function changed(index: number): void {
+    orderSocket.emit('orders.changed', {
+      schemaVersion: 1,
+      eventId: '00000000-0000-4000-8000-' + String(index).padStart(12, '0'),
+      occurredAt: '2026-11-26T12:00:00.000Z',
+    });
+  }
+
+  describe('controlled synchronization regressions', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(TestBed.inject(DOCUMENT), 'visibilityState', 'get').mockReturnValue('visible');
+    });
+    afterEach(() => {
+      TestBed.resetTestingModule();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    function failStartup(): void {
+      store.load();
+      const orders = http.expectOne('/api/orders?status=open');
+      http.expectOne('/api/instruments').flush(testData.instruments);
+      http.expectOne('/api/contract-types').flush(testData.contracts);
+      orders.flush({}, { status: 500, statusText: 'Unavailable' });
+      expect(store.status()).toBe('error');
+    }
+
+    it('executes GET at fixed deadlines throughout a continuous stream of hints', () => {
+      load();
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      for (let window = 0; window < 5; ++window) {
+        for (let tick = 0; tick < 4; ++tick) {
+          changed(window * 4 + tick);
+          vi.advanceTimersByTime(10);
+          if (tick < 3) http.expectNone('/api/orders?status=open');
+        }
+        refresh(window === 4 ? [] : testData.orders);
+      }
+      expect(store.orders()).toEqual([]);
+      vi.advanceTimersByTime(40);
+      http.expectNone('/api/orders?status=open');
+    });
+
+    it('refreshes a single event and never overlaps reads when more events arrive', () => {
+      load();
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      vi.advanceTimersByTime(40);
+      refresh(testData.orders);
+      changed(1);
+      vi.advanceTimersByTime(40);
+      const active = http.expectOne('/api/orders?status=open');
+      for (let i = 2; i < 40; ++i) {
+        changed(i);
+        vi.advanceTimersByTime(10);
+        http.expectNone('/api/orders?status=open');
+      }
+      active.flush({ data: testData.orders });
+      vi.advanceTimersByTime(39);
+      http.expectNone('/api/orders?status=open');
+      vi.advanceTimersByTime(1);
+      refresh([]);
+      changed(39);
+      vi.advanceTimersByTime(40);
+      http.expectNone('/api/orders?status=open');
+      expect(store.orders()).toEqual([]);
+    });
+
+    it.each(['connect', 'periodic', 'resume'])(
+      'recovers a failed initial GET with fresh dictionaries on %s',
+      (trigger) => {
+        failStartup();
+        store.startSynchronization();
+        if (trigger === 'connect') orderSocket.emit('connect');
+        if (trigger === 'periodic') vi.advanceTimersByTime(60_000);
+        if (trigger === 'resume')
+          TestBed.inject(DOCUMENT).dispatchEvent(new Event('visibilitychange'));
+        vi.advanceTimersByTime(40);
+        expect(store.status()).toBe('loading');
+        const orders = http.expectOne('/api/orders?status=open');
+        const instruments = http.expectOne('/api/instruments');
+        const contracts = http.expectOne('/api/contract-types');
+        for (const request of [orders, instruments, contracts])
+          expect(request.request.transferCache).toBe(false);
+        orders.flush({ data: testData.orders });
+        instruments.flush(testData.instruments);
+        expect(store.status()).toBe('loading');
+        expect(store.orders()).toEqual([]);
+        contracts.flush(testData.contracts);
+        expect(store.status()).toBe('ready');
+        expect(store.error()).toBeNull();
+        expect(store.orders()).toEqual(testData.orders);
+        expect(store.contractSizes().size).toBeGreaterThan(0);
+        vi.advanceTimersByTime(1_000);
+        http.expectNone(() => true);
+      },
+    );
+
+    it('retains an initialization hint until the active startup GET has failed', () => {
+      store.load();
+      const orders = http.expectOne('/api/orders?status=open');
+      http.expectOne('/api/instruments').flush(testData.instruments);
+      http.expectOne('/api/contract-types').flush(testData.contracts);
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      vi.advanceTimersByTime(100);
+      http.expectNone('/api/orders?status=open');
+      orders.flush({}, { status: 500, statusText: 'Unavailable' });
+      vi.advanceTimersByTime(40);
+      load();
+      expect(store.status()).toBe('ready');
+    });
+
+    it('keeps error state after dictionary failures without automatic HTTP retry loops', () => {
+      failStartup();
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      vi.advanceTimersByTime(40);
+      http.expectOne('/api/orders?status=open').flush({ data: testData.orders });
+      http.expectOne('/api/instruments').flush(testData.instruments);
+      http.expectOne('/api/contract-types').flush({}, { status: 503, statusText: 'Unavailable' });
+      expect(store.status()).toBe('error');
+      expect(store.orders()).toEqual([]);
+      vi.advanceTimersByTime(59_000);
+      http.expectNone(() => true);
+      expect(store.synchronizationError()).toBe(true);
+    });
+
+    it('cancels an old account window and invalidates its in-flight recovery', () => {
+      failStartup();
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      owner = 2;
+      authChanges.next();
+      vi.advanceTimersByTime(40);
+      http.expectNone(() => true);
+      expect(vi.getTimerCount()).toBe(0);
+      const next = TestBed.runInInjectionContext(() => new OrdersStore());
+      next.startSynchronization();
+      orderSocket.emit('connect');
+      vi.advanceTimersByTime(40);
+      const orders = http.expectOne('/api/orders?status=open');
+      const instruments = http.expectOne('/api/instruments');
+      const contracts = http.expectOne('/api/contract-types');
+      authChanges.next();
+      expect([orders, instruments, contracts].every((request) => request.cancelled)).toBe(true);
+      expect(next.status()).toBe('idle');
+      expect(store.orders()).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  it('coalesces first-connect, duplicate and burst hints and queues changes during the read', () => {
+    vi.useFakeTimers();
+    try {
+      load();
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      changed(1);
+      changed(1);
+      changed(2);
+      http.expectNone('/api/orders?status=open');
+      vi.advanceTimersByTime(40);
+      const first = http.expectOne('/api/orders?status=open');
+      expect(first.request.transferCache).toBe(false);
+      changed(3);
+      changed(4);
+      changed(4);
+      vi.advanceTimersByTime(40);
+      http.expectNone('/api/orders?status=open');
+      first.flush({ data: testData.orders });
+      vi.advanceTimersByTime(40);
+      refresh([]);
+      expect(store.orders()).toEqual([]);
+      expect(store.groups()).toEqual([]);
+      changed(4);
+      vi.advanceTimersByTime(40);
+      http.expectNone('/api/orders?status=open');
+    } finally {
+      TestBed.resetTestingModule();
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains an uncertain HTTP operation when a websocket hint updates its list', () => {
+    vi.useFakeTimers();
+    try {
+      load().quote();
+      const result = add();
+      const post = http.expectOne({ method: 'POST', url: '/api/orders' });
+      const pending = sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY);
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      changed(1);
+      vi.advanceTimersByTime(40);
+      const created = { ...input, id: 91, openPrice: 110, openTime: 1750444222000, swap: 0 };
+      refresh([...testData.orders, created]);
+      expect(store.orders().some(({ id }) => id === 91)).toBe(true);
+      expect(result).toEqual([]);
+      expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBe(pending);
+      post.error(new ProgressEvent('error'));
+      expect(store.pendingOrder()).not.toBeNull();
+    } finally {
+      TestBed.resetTestingModule();
+      vi.useRealTimers();
+    }
+  });
+
+  it('coalesces manual retry with connection hints after a failed synchronization', () => {
+    vi.useFakeTimers();
+    try {
+      load();
+      store.startSynchronization();
+      orderSocket.emit('connect');
+      vi.advanceTimersByTime(40);
+      http
+        .expectOne('/api/orders?status=open')
+        .flush({}, { status: 503, statusText: 'Unavailable' });
+      expect(store.synchronizationError()).toBe(true);
+      store.retrySynchronization();
+      changed(1);
+      vi.advanceTimersByTime(40);
+      refresh([]);
+      expect(store.synchronizationError()).toBe(false);
+      expect(store.orders()).toEqual([]);
+    } finally {
+      TestBed.resetTestingModule();
+      vi.useRealTimers();
+    }
+  });
 
   function closeOrders(
     ids: readonly number[],
@@ -467,7 +705,7 @@ describe('OrdersStore', () => {
     },
   );
 
-  it('applies a consistent close refresh after a newer creation refresh fails', () => {
+  it('queues a creation refresh after the close read and retains pending on failure', () => {
     load().quote();
     const results: CloseOrdersResult[] = [];
     store.closeOrder(10).subscribe((value) => {
@@ -485,20 +723,21 @@ describe('OrdersStore', () => {
     http
       .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
       .flush({ data: created }, { status: 201, statusText: 'Created' });
-    http
-      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
-      .flush({}, { status: 503, statusText: 'Unavailable' });
-    expect(creation).toEqual([{ error: 'save-failed' }]);
+    http.expectNone(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
     expect(results).toEqual([]);
     expect(store.pendingClosures()).toHaveLength(1);
 
     older.flush({ data: testData.orders.filter(({ id }) => id !== 10) });
     expect(results).toEqual([{ ids: [10] }]);
     expect(store.pendingClosures()).toEqual([]);
+    http
+      .expectOne(`${ordersDataConfig.apiBaseUrl}/orders?status=open`)
+      .flush({}, { status: 503, statusText: 'Unavailable' });
+    expect(creation).toEqual([{ error: 'save-failed' }]);
     expect(store.pendingOrder()).not.toBeNull();
   });
 
-  it('withholds close success when the older refresh is skipped and the applied snapshot still has the row', () => {
+  it('withholds close success for an inconsistent read and applies the queued snapshot', () => {
     load().quote();
     const results: CloseOrdersResult[] = [];
     store.closeOrder(10).subscribe((value) => results.push(value));
@@ -513,11 +752,11 @@ describe('OrdersStore', () => {
     http
       .expectOne({ method: 'POST', url: `${ordersDataConfig.apiBaseUrl}/orders` })
       .flush({ data: created }, { status: 201, statusText: 'Created' });
-    refresh([...testData.orders, created]);
+    http.expectNone(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
+    older.flush({ data: testData.orders });
+    refresh([...testData.orders.filter(({ id }) => id !== 10), created]);
     expect(creation).toEqual([{ order: created }]);
-
-    older.flush({ data: testData.orders.filter(({ id }) => id !== 10) });
-    expect(store.orders().map(({ id }) => id)).toEqual([10, 11, 20, 91]);
+    expect(store.orders().map(({ id }) => id)).toEqual([11, 20, 91]);
     expect(results).toEqual([{ ids: [], error: 'refresh-failed' }]);
     expect(store.closeRefreshRequired()).toBe(true);
 
@@ -562,7 +801,7 @@ describe('OrdersStore', () => {
     expect(sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY)).toBeNull();
   });
 
-  it('ignores an older creation refresh that completes after a newer close refresh', () => {
+  it('serializes a close refresh behind an older creation read so the final snapshot wins', () => {
     load().quote();
     add();
     const created = { ...input, id: 91, openPrice: 110, openTime: 1750444222000, swap: 0 };
@@ -575,8 +814,9 @@ describe('OrdersStore', () => {
     http
       .expectOne(`${ordersDataConfig.apiBaseUrl}/orders/10/close`)
       .flush({ data: closed }, { status: 201, statusText: 'Created' });
-    refresh([...testData.orders.filter((order) => order.id !== 10), created]);
+    http.expectNone(`${ordersDataConfig.apiBaseUrl}/orders?status=open`);
     older.flush({ data: [...testData.orders, created] });
+    refresh([...testData.orders.filter((order) => order.id !== 10), created]);
     expect(store.orders().some((order) => order.id === 10)).toBe(false);
   });
 

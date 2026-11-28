@@ -73,6 +73,7 @@ export class OrdersPage implements OnInit {
         this.formOpen.set(true);
       }
       if (this.store.legacyPending()) this.formOpen.set(true);
+      this.store.startSynchronization();
     });
   }
 

@@ -31,6 +31,7 @@ export default defineConfig({
         APP_ORIGINS: 'http://localhost:4000',
         LOGIN_MAX_ATTEMPTS: '100',
         LOGIN_MAX_ATTEMPTS_PER_IP: '200',
+        ORDERS_WS_MAX_ATTEMPTS: '500',
       },
       reuseExistingServer: false,
       timeout: 30_000,

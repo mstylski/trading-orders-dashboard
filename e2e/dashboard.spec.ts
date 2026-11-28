@@ -13,6 +13,35 @@ let pendingClosuresStorageKey: string;
 let pendingOrderStorageKey: string;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+// Keep the established HTTP recovery scenarios deterministic when a POST response
+// is deliberately withheld. The real handshake, reconnect and first subscription
+// read remain active; orders-sync.spec.ts exercises delivery of change events.
+test.beforeEach(async ({ context }) => {
+  await context.routeWebSocket(/\/api\/orders-socket\/?\?/, (browser) => {
+    const server = browser.connectToServer();
+    server.onMessage((message) => {
+      if (!message.toString().includes('"orders.changed"')) browser.send(message);
+    });
+  });
+});
+
+async function expectSubscribed(page: Page) {
+  await expect(page.getByTestId('orders-connection-status')).toHaveAttribute(
+    'data-status',
+    'connected',
+  );
+  // Connected status precedes the coalesced first synchronization read.
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        performance
+          .getEntriesByType('resource')
+          .some((entry) => entry.name.endsWith('/api/orders?status=open')),
+      ),
+    )
+    .toBe(true);
+}
+
 interface SavedOrder {
   id: number;
   symbol: string;
@@ -126,6 +155,7 @@ test('closing persists after confirmation and reload with current counters and g
     expect((await (await request.get(openOrdersUrl)).json()).data).not.toContainEqual(order);
     expect((await (await request.get(`${ordersUrl}?status=closed`)).json()).data).toEqual([closed]);
     const reloaded = await page.reload();
+    await expectSubscribed(page);
     expect(reloaded?.status()).toBe(200);
     await expect(page.getByTestId('orders-count')).toHaveText('213');
     await expectNoClosedHistory(page);
@@ -136,7 +166,7 @@ test('closing persists after confirmation and reload with current counters and g
       return document.querySelector('[aria-labelledby="closed-title"]') !== null;
     }, ssr);
     expect(ssrClosedHistory).toBe(false);
-    expect(orderListRequests).toEqual([openOrdersUrl, openOrdersUrl]);
+    expect(orderListRequests).toEqual(Array(4).fill(openOrdersUrl));
   } finally {
     release?.();
     try {
@@ -203,11 +233,9 @@ test('a 409 followed by a failed refresh can be recovered with one open-orders G
       0,
     );
     expect(apiRequests.slice(requestsBeforeRetry)).toEqual([`GET ${openOrdersUrl}`]);
-    expect(apiRequests.filter((request) => request.startsWith(`GET ${ordersUrl}`))).toEqual([
-      `GET ${openOrdersUrl}`,
-      `GET ${openOrdersUrl}`,
-      `GET ${openOrdersUrl}`,
-    ]);
+    expect(apiRequests.filter((request) => request.startsWith(`GET ${ordersUrl}`))).toEqual(
+      Array(4).fill(`GET ${openOrdersUrl}`),
+    );
   } finally {
     try {
       await page.unrouteAll({ behavior: 'wait' });
@@ -265,6 +293,7 @@ for (const recovery of ['retry', 'lookup'] as const) {
       ]);
       currentBid = 68250.25;
       await page.reload();
+      await expectSubscribed(page);
       await expect(page.getByTestId('orders-count')).toHaveText('213');
       await expectNoClosedHistory(page);
       await expect(page.getByTestId('pending-close-operation')).toHaveAttribute(
@@ -313,7 +342,7 @@ for (const recovery of ['retry', 'lookup'] as const) {
       expect(
         await page.evaluate((key) => sessionStorage.getItem(key), pendingClosuresStorageKey),
       ).toBeNull();
-      expect(orderListRequests).toEqual([openOrdersUrl, openOrdersUrl]);
+      expect(orderListRequests).toEqual(Array(4).fill(openOrdersUrl));
       expect((await (await request.get(`${ordersUrl}?status=closed`)).json()).data).toEqual([
         attempts[0].order,
       ]);
@@ -403,7 +432,7 @@ test('a mixed group refresh removes the confirmed row and retains the unknown at
         pendingClosuresStorageKey,
       ),
     ).toBe(stored);
-    expect(orderListRequests).toEqual([openOrdersUrl, openOrdersUrl]);
+    expect(orderListRequests).toEqual(Array(3).fill(openOrdersUrl));
   } finally {
     try {
       await page.unrouteAll({ behavior: 'wait' });
@@ -451,6 +480,7 @@ test('replaying a lost creation response after another tab closed it keeps it ou
     expect(closed.status()).toBe(201);
     const closedOrder = ((await closed.json()) as { data: SavedClosedOrder }).data;
     await page.reload();
+    await expectSubscribed(page);
     await expect(page.getByTestId('orders-count')).toHaveText('213');
     await expectNoClosedHistory(page);
     await expect(page.getByTestId('retry-order')).toBeVisible();
@@ -471,7 +501,7 @@ test('replaying a lost creation response after another tab closed it keeps it ou
       page.getByRole('button', { name: `Zamknij zlecenie nr ${order.id}`, exact: true }),
     ).toHaveCount(0);
     await expectNoClosedHistory(page);
-    expect(orderListRequests).toEqual([openOrdersUrl]);
+    expect(orderListRequests).toEqual(Array(3).fill(openOrdersUrl));
     expect((await (await request.get(`${ordersUrl}?status=closed`)).json()).data).toEqual([
       closedOrder,
     ]);
@@ -599,6 +629,7 @@ async function readSsr(page: Page, response: Response | null) {
 }
 
 async function interactWithHydratedDashboard(page: Page) {
+  await expectSubscribed(page);
   const addOrder = page.getByTestId('add-order');
   await expect(async () => {
     await addOrder.click();
@@ -637,7 +668,7 @@ test('renders and hydrates the anonymous login without issuing a session', async
   expect((await context.cookies()).map(({ name }) => name)).toEqual([]);
 });
 
-test('isolates concurrent private SSR documents and hydrates both accounts without browser reads', async ({
+test('isolates private SSR and reuses hydration dictionaries before one subscription synchronization', async ({
   browser,
 }) => {
   const [contextA, contextB] = await Promise.all(
@@ -726,7 +757,10 @@ test('isolates concurrent private SSR documents and hydrates both accounts witho
         0,
       );
       await finishRendering(page);
-      expect(observed[index]).toEqual({ apiRequests: [], pageErrors: [] });
+      expect(observed[index]).toEqual({
+        apiRequests: ['GET /api/auth/csrf', 'GET /api/orders?status=open'],
+        pageErrors: [],
+      });
     }
     await pages[1].getByRole('button', { name: 'Wyloguj' }).click();
     await expect(pages[1].getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
@@ -769,6 +803,7 @@ async function openFilledOrderForm(
     });
   });
   await page.goto('/');
+  await expectSubscribed(page);
   const addOrder = page.getByTestId('add-order');
   await expect(async () => {
     await addOrder.click();
@@ -1511,7 +1546,11 @@ test('hydrates an expiring SSR session without retrying initial reads and remove
     await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeEnabled();
     await expect(page.getByTestId('orders-count')).toHaveCount(0);
     await finishRendering(page);
-    expect(observed).toEqual({ apiRequests: [], pageErrors: [] });
+    // The after-render channel may request CSRF before the local expiry timer
+    // runs. An expired owner must never trigger another private orders read.
+    expect(observed.apiRequests.every((request) => request === 'GET /api/auth/csrf')).toBe(true);
+    expect(observed.apiRequests.length).toBeLessThanOrEqual(1);
+    expect(observed.pageErrors).toEqual([]);
   } finally {
     await pool.query('DELETE FROM sessions WHERE digest = $1', [digest]).finally(() => pool.end());
   }
@@ -1534,6 +1573,24 @@ test('submits the new login when the server still has the old session', async ({
 });
 
 test('a stale tab cannot log out the other account in the shared session', async ({ page }) => {
+  // Deliberately lose the revocation signal to retain the old UI context. The
+  // active-channel account replacement is covered in orders-sync.spec.ts.
+  await page.routeWebSocket(/\/api\/orders-socket\/?\?/, (browser) => {
+    const server = browser.connectToServer();
+    server.onMessage((message) => {
+      const frame = message.toString();
+      if (
+        !frame.includes('"orders.session-ended"') &&
+        !frame.includes('"orders.changed"') &&
+        !frame.startsWith('41/orders') &&
+        frame !== '1'
+      )
+        browser.send(message);
+    });
+    server.onClose(() => {
+      /* Keep the stale tab unaware of session revocation. */
+    });
+  });
   await page.goto('/');
   await interactWithHydratedDashboard(page);
   await expect(page.getByTestId('account-login')).toHaveText('demo-a');

@@ -9,6 +9,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { apiOrigin, edgeTrustedProxies, ssrPort } from './api-origin.server';
 import { join } from 'node:path';
+import { proxyOrdersUpgrade } from './orders-upgrade.server';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
@@ -90,13 +91,14 @@ app.use((req, res, next) => {
  * The server listens on the port defined by the `PORT` environment variable, or defaults to 4000.
  */
 if (isMainModule(import.meta.url) || process.env['pm_id']) {
-  app.listen(ssrPort, (error) => {
+  const server = app.listen(ssrPort, (error) => {
     if (error) {
       throw error;
     }
 
     console.log(`Node Express server listening on http://localhost:${ssrPort}`);
   });
+  server.on('upgrade', proxyOrdersUpgrade);
 }
 
 /**

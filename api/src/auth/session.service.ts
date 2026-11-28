@@ -2,7 +2,7 @@ import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/c
 import { parse } from 'cookie';
 import { csrfSync } from 'csrf-sync';
 import type { Request, Response } from 'express';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { SESSION_COOKIE_NAME } from '../../contracts/session-cookie';
 import { PrismaService } from '../prisma/prisma.service';
 import { authConfig } from './auth.config';
@@ -16,6 +16,18 @@ export interface SessionRequest extends Request {
   sessionCsrf?: string;
 }
 
+export type PrivateSession = NonNullable<SessionRequest['authSession']> & {
+  user: { id: number; login: string };
+};
+
+export class SocketAuthenticationError extends Error {
+  readonly data: { code: string };
+  constructor(code: string) {
+    super(code);
+    this.data = { code };
+  }
+}
+
 const csrf = csrfSync({
   size: 32,
   getTokenFromRequest: (req) => req.get('X-CSRF-Token'),
@@ -27,6 +39,7 @@ const csrf = csrfSync({
 
 @Injectable()
 export class SessionService {
+  private readonly revoked = new Set<(digest: string) => void>();
   private readonly config = authConfig();
   private readonly cookie = {
     httpOnly: true,
@@ -37,9 +50,17 @@ export class SessionService {
   constructor(private readonly prisma: PrismaService) {}
 
   async read(req: SessionRequest): Promise<void> {
-    const token = parse(req.headers.cookie ?? '')[SESSION_COOKIE_NAME];
+    const row = await this.readCookie(req.headers.cookie);
+    if (row) {
+      req.authSession = { digest: row.digest, expiresAt: row.expiresAt, user: row.user };
+      req.sessionCsrf = row.csrfToken;
+    }
+  }
+
+  private async readCookie(cookie: string | undefined) {
+    const token = parse(cookie ?? '')[SESSION_COOKIE_NAME];
     if (!token || !/^[\w-]{43}$/.test(token)) return;
-    const row = await this.prisma.client.session.findUnique({
+    return this.prisma.client.session.findUnique({
       where: { digest: this.digest(token), expiresAt: { gt: new Date() } },
       select: {
         digest: true,
@@ -48,9 +69,52 @@ export class SessionService {
         user: { select: { id: true, login: true } },
       },
     });
-    if (row) {
-      req.authSession = { digest: row.digest, expiresAt: row.expiresAt, user: row.user };
-      req.sessionCsrf = row.csrfToken;
+  }
+
+  async authenticateSocket(
+    cookie: string | undefined,
+    origin: string | undefined,
+    csrfToken: unknown,
+    expectedOwnerId: unknown,
+  ): Promise<PrivateSession> {
+    if (!this.config.origins.has(origin ?? ''))
+      throw new SocketAuthenticationError('ORIGIN_FORBIDDEN');
+    const row = await this.readCookie(cookie);
+    if (!row?.user) throw new SocketAuthenticationError('UNAUTHENTICATED');
+    if (
+      typeof csrfToken !== 'string' ||
+      Buffer.byteLength(csrfToken) !== Buffer.byteLength(row.csrfToken) ||
+      !timingSafeEqual(Buffer.from(csrfToken), Buffer.from(row.csrfToken))
+    )
+      throw new SocketAuthenticationError('CSRF_INVALID');
+    if (expectedOwnerId !== undefined && expectedOwnerId !== row.user.id)
+      throw new SocketAuthenticationError('AUTH_CONTEXT_CHANGED');
+    return { digest: row.digest, expiresAt: row.expiresAt, user: row.user };
+  }
+
+  async isCurrent(session: PrivateSession): Promise<boolean> {
+    return !!(await this.prisma.client.session.findUnique({
+      where: {
+        digest: session.digest,
+        userId: session.user.id,
+        expiresAt: { gt: new Date() },
+      },
+      select: { digest: true },
+    }));
+  }
+
+  onRevoked(listener: (digest: string) => void): () => void {
+    this.revoked.add(listener);
+    return () => this.revoked.delete(listener);
+  }
+
+  private notifyRevoked(digest: string): void {
+    for (const listener of this.revoked) {
+      try {
+        listener(digest);
+      } catch {
+        /* Session revocation is already durable. */
+      }
     }
   }
 
@@ -81,6 +145,7 @@ export class SessionService {
       await tx.session.deleteMany({ where: { expiresAt: { lte: now } } });
       await tx.session.create({ data, select: { digest: true } });
     });
+    if (req.authSession) this.notifyRevoked(req.authSession.digest);
     res.cookie(SESSION_COOKIE_NAME, token, { ...this.cookie, expires: expiresAt });
     if (userId !== null) res.set('X-Session-Expires-At', String(expiresAt.getTime()));
   }
@@ -90,6 +155,7 @@ export class SessionService {
       where: { digest: req.authSession!.digest },
     });
     if (!revoked.count) throw new UnauthorizedException();
+    this.notifyRevoked(req.authSession!.digest);
     res.clearCookie(SESSION_COOKIE_NAME, this.cookie);
   }
 

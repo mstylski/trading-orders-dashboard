@@ -190,3 +190,12 @@
     animation: none;
   }
 }
+.orders-synchronization {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-block: 1rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}

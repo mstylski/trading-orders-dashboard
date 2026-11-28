@@ -18,6 +18,50 @@
       <span class="add-button-icon" aria-hidden="true">+</span> Dodaj zlecenie
     </button>
   </div>
+  <section class="orders-synchronization" aria-label="Synchronizacja zleceń">
+    <span
+      role="status"
+      data-testid="orders-connection-status"
+      [attr.data-status]="store.ordersConnectionStatus()"
+    >
+      @switch (store.ordersConnectionStatus()) {
+        @case ('connected') {
+          Synchronizacja zleceń połączona.
+        }
+        @case ('auth-required') {
+          Synchronizacja wymaga sprawdzenia sesji.
+        }
+        @case ('forbidden') {
+          Połączenie synchronizacji zostało odrzucone.
+        }
+        @case ('reconnecting') {
+          Ponowne łączenie synchronizacji zleceń. Możesz nadal tworzyć i zamykać zlecenia.
+        }
+        @default {
+          Łączenie synchronizacji zleceń…
+        }
+      }
+    </span>
+    @if (store.synchronizationError()) {
+      <span role="alert">Nie udało się odświeżyć zleceń. Spróbuj ponownie.</span>
+    }
+    @if (
+      store.synchronizationError() ||
+      store.ordersConnectionStatus() === 'reconnecting' ||
+      store.ordersConnectionStatus() === 'auth-required' ||
+      store.ordersConnectionStatus() === 'forbidden'
+    ) {
+      <button
+        class="button secondary"
+        type="button"
+        data-testid="retry-orders-sync"
+        [disabled]="store.synchronizing()"
+        (click)="store.retrySynchronization()"
+      >
+        {{ store.synchronizing() ? 'Synchronizacja…' : 'Synchronizuj zlecenia' }}
+      </button>
+    }
+  </section>
   @if (store.closeRefreshRequired()) {
     <section class="state-panel" aria-label="Odświeżenie zleceń">
       <p class="field-error" role="alert">{{ closeRefreshError }}</p>

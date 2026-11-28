@@ -12,7 +12,13 @@ function deferred() {
 }
 
 async function openDraft(page: Page): Promise<void> {
+  const synchronized = page.waitForResponse(appOrigin + '/api/orders?status=open');
   await page.goto('/');
+  await expect(page.getByTestId('orders-connection-status')).toHaveAttribute(
+    'data-status',
+    'connected',
+  );
+  expect((await synchronized).status()).toBe(200);
   await expect(page.getByTestId('account-login')).toHaveText('demo-a');
   await expect(async () => {
     await page.getByTestId('add-order').click();
@@ -84,7 +90,7 @@ test('logout remains clickable during focus verification and wins over its delay
   }
 });
 
-test('a same-account focus check keeps the dashboard draft and does not reload orders', async ({
+test('a same-account focus check keeps the dashboard draft and synchronizes open orders', async ({
   page,
 }) => {
   await openDraft(page);
@@ -125,7 +131,7 @@ test('a same-account focus check keeps the dashboard draft and does not reload o
     await expect(page.getByLabel('Symbol', { exact: true })).toHaveValue('BTCUSD');
     await expect(page.getByLabel('Strona', { exact: true })).toHaveValue('SELL');
     await expect(page.getByLabel('Wolumen', { exact: true })).toHaveValue('0,125');
-    expect(orderReads).toEqual([]);
+    await expect.poll(() => orderReads).toEqual([appOrigin + '/api/orders?status=open']);
     const loggedOut = page.waitForResponse(
       (response) => response.url() === logoutUrl && response.request().method() === 'POST',
     );
