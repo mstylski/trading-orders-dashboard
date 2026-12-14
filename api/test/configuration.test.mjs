@@ -30,6 +30,13 @@ for (const [label, overrides, expected] of [
   ['missing production origins', { APP_ORIGINS: '' }, /APP_ORIGINS/],
   ['insecure production origins', { APP_ORIGINS: 'http://dashboard.example' }, /HTTPS/],
   ['invalid application origin', { APP_ORIGINS: marker }, /APP_ORIGINS/],
+  ['invalid API port', { API_PORT: marker }, /API_PORT/],
+  ['out of range API port', { API_PORT: '65536' }, /API_PORT/],
+  ['invalid proxy trust', { TRUSTED_PROXIES: marker }, /TRUSTED_PROXIES/],
+  ['invalid socket limit', { ORDERS_WS_MAX_ATTEMPTS: marker }, /ORDERS_WS/],
+  ['invalid login window', { LOGIN_WINDOW_SECONDS: '0' }, /LOGIN_WINDOW_SECONDS/],
+  ['excessive session lifetime', { SESSION_TTL_SECONDS: '31536001' }, /SESSION_TTL_SECONDS/],
+  ['invalid shutdown limit', { SHUTDOWN_TIMEOUT_SECONDS: '121' }, /SHUTDOWN_TIMEOUT_SECONDS/],
   ['missing database URL', { DATABASE_URL: '' }, /DATABASE_URL/],
   ['invalid database URL', { DATABASE_URL: marker }, /DATABASE_URL/],
   [

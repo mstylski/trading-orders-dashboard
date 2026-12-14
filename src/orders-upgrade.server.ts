@@ -4,6 +4,7 @@ import { request as httpsRequest } from 'node:https';
 import type { Duplex } from 'node:stream';
 import proxyaddr from 'proxy-addr';
 import { apiOrigin, edgeTrustedProxies } from './api-origin.server';
+import { requestId } from '../api/contracts/observability.server';
 
 const trust = edgeTrustedProxies
   ? proxyaddr.compile(edgeTrustedProxies.split(',').map((address) => address.trim()))
@@ -32,6 +33,7 @@ export function proxyOrdersUpgrade(req: IncomingMessage, socket: Duplex, head: B
   // Upgrade requests bypass Express. Apply its trust policy explicitly and
   // replace incoming forwarding headers before passing the request to Nest.
   headers['x-forwarded-for'] = proxyaddr(req, trust);
+  headers['x-request-id'] = requestId(req.headers['x-request-id']);
   const send = apiOrigin.startsWith('https:') ? httpsRequest : httpRequest;
   const upstream = send(apiOrigin, { path: req.url, method: 'GET', headers });
   let tunnel: Duplex | undefined;

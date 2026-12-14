@@ -33,10 +33,12 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
   }
 
   before(async () => {
-    const databaseUrl = assertLocalTestDatabase(process.env['TEST_DATABASE_URL']);
+    const databaseUrl = assertLocalTestDatabase(
+      process.env['TEST_RUNTIME_DATABASE_URL'] ?? process.env['TEST_DATABASE_URL'],
+    );
     databaseUrl.searchParams.set('options', '-c timezone=Europe/Warsaw');
     process.env['DATABASE_URL'] = databaseUrl.href;
-    prisma = createPrismaClient();
+    prisma = createPrismaClient(assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href);
     await startApi();
     session = await signIn(baseUrl);
   });
@@ -132,7 +134,10 @@ describe('Durable order closures (HTTP, real PostgreSQL, transaction conflicts)'
       assert.equal(stored.closeTime.getTime(), body.data.closeTime);
       // A Prisma read can mask a timezone shift if Prisma also wrote the timestamp.
       const sql = new pg.Client({
-        connectionString: process.env['DATABASE_URL'],
+        connectionString: assertLocalTestDatabase(
+          process.env['TEST_RUNTIME_DATABASE_URL'] ?? process.env['TEST_DATABASE_URL'],
+        ).href,
+        options: '-c timezone=Europe/Warsaw',
         connectionTimeoutMillis: 1000,
       });
       try {

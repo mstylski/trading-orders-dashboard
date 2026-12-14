@@ -9,6 +9,7 @@ import {
 import { parse } from 'cookie';
 import { SESSION_COOKIE_NAME } from '../../api/contracts/session-cookie';
 import { apiOrigin } from '../api-origin.server';
+import { requestId } from '../../api/contracts/observability.server';
 import { provideServerRendering, withRoutes } from '@angular/ssr';
 import { appConfig } from './app.config';
 import { serverRoutes } from './app.routes.server';
@@ -32,6 +33,10 @@ class ServerApiBackend extends FetchBackend {
       ? parse(this.documentRequest?.headers.get('cookie') ?? '')[SESSION_COOKIE_NAME]
       : undefined;
     let headers = req.headers.delete('Cookie');
+    headers = headers.set(
+      'X-Request-ID',
+      requestId(this.documentRequest?.headers.get('x-request-id')),
+    );
     if (cookie && /^[\w-]{43}$/.test(cookie)) {
       headers = headers.set('Cookie', `${SESSION_COOKIE_NAME}=${cookie}`);
     }

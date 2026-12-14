@@ -30,3 +30,7 @@ out-tsc export-ignore
 bazel-out export-ignore
 /api/prisma/generated export-ignore
 *.log export-ignore
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.Dockerfile text eol=lf
+docker/Caddyfile text eol=lf

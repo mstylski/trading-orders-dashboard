@@ -226,7 +226,9 @@ describe('Database deadlines (real TCP server, real PostgreSQL and real NestJS p
     { timeout: 25000 },
     async () => {
       // This test takes an exclusive lock; allow only the dedicated local test DB.
-      const databaseUrl = assertLocalTestDatabase(process.env['TEST_DATABASE_URL']);
+      const databaseUrl = assertLocalTestDatabase(
+        process.env['TEST_RUNTIME_DATABASE_URL'] ?? process.env['TEST_DATABASE_URL'],
+      );
       const applicationName = `instruments_timeout_${randomUUID()}`;
       databaseUrl.searchParams.set('application_name', applicationName);
       const blocker = new pg.Client({

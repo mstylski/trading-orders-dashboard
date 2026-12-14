@@ -26,10 +26,12 @@ export function authConfig() {
   if (secure && origins.some((origin) => origin.startsWith('http://')))
     throw new Error('Use a single cookie security mode in APP_ORIGINS.');
   if (production && !secure) throw new Error('APP_ORIGINS must use HTTPS in production.');
+  const ttl = positiveInteger('SESSION_TTL_SECONDS', 3600);
+  if (ttl > 31_536_000) throw new Error('Invalid SESSION_TTL_SECONDS');
   return {
     secret,
     origins: new Set(origins),
     secure,
-    ttl: positiveInteger('SESSION_TTL_SECONDS', 3600),
+    ttl,
   };
 }

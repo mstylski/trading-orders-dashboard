@@ -1,11 +1,13 @@
 import { createPrismaClient } from './client';
 import { demoCredentials, provisionDemoUsers } from './demo-users';
 import { loadFixtures } from './fixtures';
+import { assertDevelopmentSeed } from './seed-safety';
 
 async function main() {
+  const databaseUrl = assertDevelopmentSeed(process.env);
   const credentials = await demoCredentials();
   const fixtures = loadFixtures();
-  const prisma = createPrismaClient();
+  const prisma = createPrismaClient(databaseUrl);
   try {
     // Development snapshot: replace all three tables atomically. Delete children
     // first, then insert parents first so that RESTRICT foreign keys stay valid.
@@ -31,7 +33,11 @@ async function main() {
   }
 }
 
-main().catch(() => {
-  console.error('Seed failed. Check migrations, DATABASE_URL and both demo password settings.');
+main().catch((error: unknown) => {
+  if (error instanceof Error && error.message.startsWith('Destructive seed refused.')) {
+    console.error(error.message);
+  } else {
+    console.error('Seed failed. Check migrations, DATABASE_URL and both demo password settings.');
+  }
   process.exitCode = 1;
 });

@@ -1,0 +1,28 @@
+name: Scheduled security scan
+on:
+  schedule:
+    - cron: '37 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: security-scan
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build current images for a fresh vulnerability database scan
+        run: |
+          docker build -f docker/api.Dockerfile --target runtime -t trading-orders-api:ci .
+          docker build -f docker/api.Dockerfile --target migrate -t trading-orders-migrate:ci .
+          docker build -f docker/ssr.Dockerfile -t trading-orders-ssr:ci .
+      - name: Reject high and critical vulnerabilities
+        run: bash ops/scan-images.sh

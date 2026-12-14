@@ -1,23 +1,190 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
+x-app: &app
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  stop_grace_period: 25s
+  logging: *logging
+
 services:
-  postgres:
-    image: postgres:18.6-bookworm
+  db:
+    image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
+    cpus: ${DB_CPUS:-1.0}
+    mem_limit: ${DB_MEMORY:-1g}
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: trading_orders
-      POSTGRES_USER: trading
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or the environment}
-    ports:
-      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
+      POSTGRES_DB: ${POSTGRES_DB:-trading_orders_app}
+      POSTGRES_USER: ${POSTGRES_USER:-trading_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      BACKUP_PASSWORD: ${BACKUP_PASSWORD:?Set BACKUP_PASSWORD}
     volumes:
-      - postgres_data:/var/lib/postgresql
-      - ./db/init:/docker-entrypoint-initdb.d:ro
-      - ./db:/workspace/db:ro
-    command: ['postgres', '-c', 'timezone=UTC']
+      - app_data:/var/lib/postgresql
+    command: [postgres, -c, timezone=UTC]
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U trading -d trading_orders']
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+    logging: *logging
+
+  database-access: &database-access
+    <<: *app
+    image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
+    cpus: ${DATABASE_ACCESS_CPUS:-0.5}
+    mem_limit: ${DATABASE_ACCESS_MEMORY:-128m}
+    restart: 'no'
+    user: postgres
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-trading_admin}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-trading_orders_app}
+      MIGRATOR_PASSWORD: ${MIGRATOR_PASSWORD:?Set MIGRATOR_PASSWORD}
+      RUNTIME_PASSWORD: ${RUNTIME_PASSWORD:?Set RUNTIME_PASSWORD}
+      BACKUP_PASSWORD: ${BACKUP_PASSWORD:?Set BACKUP_PASSWORD}
+    command: [sh, -ec, 'psql -X -v ON_ERROR_STOP=1 -d "$$POSTGRES_DB" -f /provision.sql']
+    volumes:
+      - ./docker/postgres/provision.sql:/provision.sql:ro
+    depends_on:
+      db: { condition: service_healthy }
+    networks: [backend]
+
+  migrate:
+    <<: *app
+    image: ${MIGRATE_IMAGE:-trading-orders-migrate:local}
+    cpus: ${MIGRATE_CPUS:-1.0}
+    mem_limit: ${MIGRATE_MEMORY:-1g}
+    restart: 'no'
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL to the migrator role}
+    depends_on:
+      database-access: { condition: service_completed_successfully }
+    networks: [backend]
+
+  database-grants:
+    <<: *database-access
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  api:
+    <<: *app
+    image: ${API_IMAGE:-trading-orders-api:local}
+    cpus: ${API_CPUS:-1.0}
+    mem_limit: ${API_MEMORY:-512m}
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET}
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-3600}
+      API_PORT: '3000'
+      APP_ORIGINS: ${APP_ORIGINS:?Set APP_ORIGINS}
+      TRUSTED_PROXIES: ${PROXY_IP:-172.30.12.10},${SSR_IP:-172.30.12.11}
+      SHUTDOWN_TIMEOUT_SECONDS: '15'
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-10}
+      LOGIN_MAX_ATTEMPTS_PER_IP: ${LOGIN_MAX_ATTEMPTS_PER_IP:-50}
+      LOGIN_WINDOW_SECONDS: ${LOGIN_WINDOW_SECONDS:-900}
+      ORDERS_WS_MAX_MESSAGE_BYTES: ${ORDERS_WS_MAX_MESSAGE_BYTES:-4096}
+      ORDERS_WS_MAX_ATTEMPTS: ${ORDERS_WS_MAX_ATTEMPTS:-30}
+      ORDERS_WS_ATTEMPT_WINDOW_SECONDS: ${ORDERS_WS_ATTEMPT_WINDOW_SECONDS:-60}
+      ORDERS_WS_MAX_CONNECTIONS_PER_SESSION: ${ORDERS_WS_MAX_CONNECTIONS_PER_SESSION:-20}
+      ORDERS_WS_SESSION_CHECK_SECONDS: ${ORDERS_WS_SESSION_CHECK_SECONDS:-15}
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          "fetch('http://127.0.0.1:3000/health/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
       interval: 5s
       timeout: 5s
-      retries: 10
-      start_period: 10s
+      retries: 12
+      start_period: 15s
+    depends_on:
+      database-grants: { condition: service_completed_successfully }
+    networks: [backend]
 
+  ssr:
+    <<: *app
+    image: ${SSR_IMAGE:-trading-orders-ssr:local}
+    cpus: ${SSR_CPUS:-1.0}
+    mem_limit: ${SSR_MEMORY:-512m}
+    environment:
+      NODE_ENV: production
+      PORT: '4000'
+      API_ORIGIN: http://api:3000
+      EDGE_TRUSTED_PROXIES: ${PROXY_IP:-172.30.12.10}
+      NG_ALLOWED_HOSTS: localhost,127.0.0.1
+      SHUTDOWN_TIMEOUT_SECONDS: '15'
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          "fetch('http://127.0.0.1:4000/health/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    depends_on:
+      api: { condition: service_healthy }
+    networks:
+      backend:
+        ipv4_address: ${SSR_IP:-172.30.12.11}
+
+  proxy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    cpus: ${PROXY_CPUS:-0.5}
+    mem_limit: ${PROXY_MEMORY:-128m}
+    restart: unless-stopped
+    environment:
+      CADDY_ADDRESS: ':80'
+    ports:
+      - '127.0.0.1:${HTTP_PORT:-4000}:80'
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: [CMD-SHELL, 'wget -q -O /dev/null http://127.0.0.1:8080/health/live']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      ssr: { condition: service_healthy }
+    networks:
+      backend:
+        ipv4_address: ${PROXY_IP:-172.30.12.10}
+    logging: *logging
+
+  initialize:
+    <<: *app
+    image: ${MIGRATE_IMAGE:-trading-orders-migrate:local}
+    cpus: ${MIGRATE_CPUS:-1.0}
+    mem_limit: ${MIGRATE_MEMORY:-1g}
+    restart: 'no'
+    profiles: [initialize]
+    command: [node, --import, tsx, api/prisma/initialize.ts]
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL}
+      DEMO_A_PASSWORD: ${DEMO_A_PASSWORD:-}
+      DEMO_B_PASSWORD: ${DEMO_B_PASSWORD:-}
+    depends_on:
+      database-grants: { condition: service_completed_successfully }
+    networks: [backend]
+
+networks:
+  backend:
+    ipam:
+      config:
+        - subnet: ${DOCKER_SUBNET:-172.30.12.0/24}
 volumes:
-  postgres_data:
+  app_data:

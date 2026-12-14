@@ -30,7 +30,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
 
   before(
     async () => {
-      const databaseUrl = assertLocalTestDatabase(process.env['TEST_DATABASE_URL']);
+      const databaseUrl = assertLocalTestDatabase(
+        process.env['TEST_RUNTIME_DATABASE_URL'] ?? process.env['TEST_DATABASE_URL'],
+      );
       process.env['DATABASE_URL'] = databaseUrl.href;
       // Starting outside the project root guards against paths based on process.cwd().
       process.chdir(fileURLToPath(new URL('../../dist/api/', import.meta.url)));
@@ -85,7 +87,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
 
   for (const side of ['BUY', 'SELL']) {
     it(`POST /orders persists ${side} with a server-assigned millisecond opening time and returns the GET representation`, async () => {
-      const prisma = createPrismaClient();
+      const prisma = createPrismaClient(
+        assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+      );
       // A unique instrument makes cleanup safe even if HTTP fails after committing
       // or a malformed response prevents us from learning the generated order id.
       const symbol = `POST_${randomUUID()}`;
@@ -163,7 +167,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
   }
 
   async function withCreationInstrument(check) {
-    const prisma = createPrismaClient();
+    const prisma = createPrismaClient(
+      assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+    );
     const symbol = `IDEMPOTENCY_${randomUUID()}`;
     let created = false;
     try {
@@ -230,7 +236,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
   });
 
   it('GET /orders/operations leaves a missing key unresolved without reserving or inserting', async () => {
-    const prisma = createPrismaClient();
+    const prisma = createPrismaClient(
+      assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+    );
     const key = randomUUID();
     try {
       const ordersBefore = await prisma.order.count();
@@ -446,7 +454,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
   }
 
   it('POST /orders rejects client-assigned id or openTime before reserving the key', async () => {
-    const prisma = createPrismaClient();
+    const prisma = createPrismaClient(
+      assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+    );
     try {
       for (const supplied of [{ id: 123 }, { openTime: 0 }]) {
         const key = randomUUID();
@@ -501,7 +511,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
   }
 
   async function withTemporaryOrder(overrides, check) {
-    const prisma = createPrismaClient();
+    const prisma = createPrismaClient(
+      assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+    );
     const row = {
       id: BigInt(randomInt(1_000_000_000, 2_000_000_000)),
       symbol: 'BTCUSD',
@@ -632,7 +644,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
   });
 
   it('GET /instruments reads current PostgreSQL rows instead of the JSON fixture', async () => {
-    const prisma = createPrismaClient();
+    const prisma = createPrismaClient(
+      assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+    );
     const instrument = { symbol: `INTEGRATION_${randomUUID()}`, contractType: 0 };
     let created = false;
 
@@ -681,7 +695,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
   });
 
   it('GET /contract-types reads a temporary PostgreSQL Decimal and cleans up to six records', async () => {
-    const prisma = createPrismaClient();
+    const prisma = createPrismaClient(
+      assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+    );
     const contractType = randomInt(6, 32768);
     const expected = { contractType, contractSize: 0.125 };
     let created = false;
@@ -716,7 +732,9 @@ describe('NestJS HTTP contract (compiled API, seeded PostgreSQL, working directo
     ['9007199254740993', 'loses integer precision'],
   ]) {
     it(`GET /contract-types rejects a Decimal that ${reason}`, async () => {
-      const prisma = createPrismaClient();
+      const prisma = createPrismaClient(
+        assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href,
+      );
       const contractType = randomInt(6, 32768);
       let created = false;
 

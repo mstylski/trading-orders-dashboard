@@ -1,0 +1,59 @@
+name: CI
+on:
+  pull_request:
+  push:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm install --global npm@11.17.0
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run ci:local
+      - name: Scan dependencies and local tested images
+        run: bash ops/scan-images.sh
+      - name: Always collect logs and remove the isolated test project
+        if: always()
+        env:
+          POSTGRES_USER: trading_admin
+          POSTGRES_PASSWORD: unused-cleanup-value
+          MIGRATOR_PASSWORD: unused-cleanup-value
+          RUNTIME_PASSWORD: unused-cleanup-value
+          BACKUP_PASSWORD: unused-cleanup-value
+          MIGRATION_DATABASE_URL: postgresql://trading_migrator:cleanup@db:5432/trading_orders_test
+          DATABASE_URL: postgresql://trading_runtime:cleanup@db:5432/trading_orders_test
+          SESSION_SECRET: unused-cleanup-configuration-value
+          APP_ORIGINS: http://localhost:4000
+          PROXY_IP: 172.30.13.10
+          SSR_IP: 172.30.13.11
+        run: |
+          mkdir -p tmp/ci
+          dc=(docker compose --env-file ops/empty.env -p trading-orders-ci -f compose.yaml -f compose.local.yaml -f compose.ci.yaml)
+          "${dc[@]}" logs --no-color --tail 200 > tmp/ci/final-containers.log 2>&1 || true
+          "${dc[@]}" down -v --remove-orphans
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: diagnostics-${{ github.sha }}
+          path: |
+            playwright-report/
+            test-results/
+            tmp/ci/*.log
+            tmp/ci/*.json
+          retention-days: 7

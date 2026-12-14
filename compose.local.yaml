@@ -1,0 +1,13 @@
+services:
+  migrate:
+    build: { context: ., dockerfile: docker/api.Dockerfile, target: migrate }
+  api:
+    build: { context: ., dockerfile: docker/api.Dockerfile, target: runtime }
+    environment:
+      NODE_ENV: development
+    depends_on:
+      initialize: { condition: service_completed_successfully }
+  ssr:
+    build: { context: ., dockerfile: docker/ssr.Dockerfile, target: runtime }
+  initialize:
+    profiles: !reset []

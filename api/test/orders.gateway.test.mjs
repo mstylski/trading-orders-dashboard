@@ -40,7 +40,9 @@ describe('Real orders gateway with PostgreSQL sessions and committed HTTP writes
 
   before(async () => {
     const values = {
-      DATABASE_URL: assertLocalTestDatabase(process.env.TEST_DATABASE_URL).href,
+      DATABASE_URL: assertLocalTestDatabase(
+        process.env.TEST_RUNTIME_DATABASE_URL ?? process.env.TEST_DATABASE_URL,
+      ).href,
       ORDERS_WS_SESSION_CHECK_SECONDS: '1',
       ORDERS_WS_MAX_ATTEMPTS: '100',
     };
@@ -48,7 +50,7 @@ describe('Real orders gateway with PostgreSQL sessions and committed HTTP writes
       previous[key] = process.env[key];
       process.env[key] = value;
     }
-    db = createPrismaClient();
+    db = createPrismaClient(assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href);
     app = await createApi({ logger: false, abortOnError: false });
     await app.listen(0, '127.0.0.1');
     base = await app.getUrl();
@@ -423,7 +425,9 @@ describe('Gateway admission budgets and trusted client addresses', () => {
   }
 
   before(async () => {
-    settings.DATABASE_URL = assertLocalTestDatabase(process.env.TEST_DATABASE_URL).href;
+    settings.DATABASE_URL = assertLocalTestDatabase(
+      process.env.TEST_RUNTIME_DATABASE_URL ?? process.env.TEST_DATABASE_URL,
+    ).href;
     for (const [key, value] of Object.entries(settings)) {
       previous[key] = process.env[key];
       process.env[key] = value;

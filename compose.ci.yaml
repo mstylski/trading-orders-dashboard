@@ -1,0 +1,27 @@
+# This project has its own named volumes; never combine with the demo project.
+services:
+  db:
+    ports: ['127.0.0.1:55433:5432']
+    volumes:
+      - ./db:/workspace/db:ro
+  api:
+    environment:
+      NODE_ENV: development
+      LOGIN_MAX_ATTEMPTS: '100'
+      LOGIN_MAX_ATTEMPTS_PER_IP: '200'
+      ORDERS_WS_MAX_ATTEMPTS: '500'
+  proxy:
+    # Keep these mounts in the final HTTP configuration too, so down -v removes
+    # the local CA volumes after the temporary HTTPS override has been removed.
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+networks:
+  backend:
+    ipam:
+      config: !override
+        - subnet: 172.30.13.0/24
+# Only the isolated Secure-cookie/WSS probe needs a local CA and TLS port.
+volumes:
+  caddy_data:
+  caddy_config:

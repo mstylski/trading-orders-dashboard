@@ -1,0 +1,34 @@
+{
+  admin off
+  log default {
+    output stdout
+    format filter {
+      wrap json
+      fields {
+        request delete
+      }
+    }
+  }
+}
+
+:8080 {
+  respond /health/live 200
+}
+
+{$CADDY_ADDRESS} {
+  @foreign not host localhost 127.0.0.1
+  respond @foreign 421
+  # Never log raw request URLs/headers: operation UUIDs and CSRF are private.
+  # Request logs with route templates are emitted by API and SSR instead.
+  request_header X-Request-ID {http.request.uuid}
+  header X-Request-ID {http.request.uuid}
+  handle /api/orders-socket* {
+    reverse_proxy api:3000
+  }
+  handle_path /api/* {
+    reverse_proxy api:3000
+  }
+  handle {
+    reverse_proxy ssr:4000
+  }
+}

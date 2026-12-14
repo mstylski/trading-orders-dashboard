@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
+import { eventLog } from '../../contracts/observability.server';
 import { randomUUID } from 'node:crypto';
 
 export interface OrdersChanged {
@@ -11,7 +12,6 @@ export interface OrdersChanged {
 // failure must never turn a committed HTTP operation into an apparent failure.
 @Injectable()
 export class OrdersChangesService {
-  private readonly logger = new Logger(OrdersChangesService.name);
   private transport?: (userId: number, event: OrdersChanged) => Promise<void>;
 
   attach(transport: (userId: number, event: OrdersChanged) => Promise<void>): () => void {
@@ -30,7 +30,7 @@ export class OrdersChangesService {
     void Promise.resolve()
       .then(() => this.transport?.(userId, event))
       .catch(() => {
-        this.logger.warn('Order change notification could not be delivered');
+        eventLog('api', 'warn', 'orders_publication_failed');
       });
   }
 }

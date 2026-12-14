@@ -62,3 +62,8 @@ __screenshots__/
 # System files
 .DS_Store
 Thumbs.db
+
+/backups/
+*.dump
+*.dump.sha256
+*.dump.*.partial

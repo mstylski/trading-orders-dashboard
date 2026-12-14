@@ -1390,7 +1390,7 @@ test('shares the SSR account in parallel tabs and clears it after logout', async
         groups: '108 symboli',
       });
     }
-    expect((await context.cookies()).map(({ name }) => name)).toEqual([sessionCookie]);
+    expect((await context.cookies(appOrigin)).map(({ name }) => name)).toEqual([sessionCookie]);
 
     await Promise.all(pages.map(interactWithHydratedDashboard));
     await pages[0].getByRole('button', { name: 'Wyloguj' }).click();

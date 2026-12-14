@@ -9,11 +9,17 @@ module.exports = defineConfig([
     ignores: ['api/prisma/generated/**'],
   },
   {
-    files: ['api/**/*.ts', 'e2e/**/*.ts', 'prisma.config.ts', 'playwright.config.ts'],
+    files: [
+      'api/**/*.ts',
+      'e2e/**/*.ts',
+      'prisma.config.ts',
+      'playwright.config.ts',
+      'docker/*.ts',
+    ],
     extends: [eslint.configs.recommended, tseslint.configs.recommended, tseslint.configs.stylistic],
   },
   {
-    files: ['api/**/*.mjs', 'db/tests/**/*.mjs'],
+    files: ['api/**/*.mjs', 'db/tests/**/*.mjs', 'ops/**/*.mjs'],
     extends: [eslint.configs.recommended],
   },
   {

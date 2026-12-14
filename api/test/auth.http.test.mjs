@@ -28,10 +28,12 @@ describe('Account and session boundaries', () => {
   }
 
   before(async () => {
-    process.env.DATABASE_URL = assertLocalTestDatabase(process.env.TEST_DATABASE_URL).href;
+    process.env.DATABASE_URL = assertLocalTestDatabase(
+      process.env.TEST_RUNTIME_DATABASE_URL ?? process.env.TEST_DATABASE_URL,
+    ).href;
     process.env.LOGIN_MAX_ATTEMPTS = '2';
     process.env.LOGIN_MAX_ATTEMPTS_PER_IP = '10';
-    db = createPrismaClient();
+    db = createPrismaClient(assertLocalTestDatabase(process.env['TEST_DATABASE_URL']).href);
     await start();
     a = await signIn(base);
     b = await signIn(base, 'b');

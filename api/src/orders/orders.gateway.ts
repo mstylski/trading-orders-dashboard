@@ -7,6 +7,7 @@ import type { IncomingMessage } from 'node:http';
 import { positiveInteger } from '../auth/auth.config';
 import { PrivateSession, SessionService, SocketAuthenticationError } from '../auth/session.service';
 import { OrdersChanged, OrdersChangesService } from './orders-changes.service';
+import { eventLog, requestId } from '../../contracts/observability.server';
 
 interface Connection {
   socket: Socket;
@@ -60,6 +61,7 @@ export class OrdersGateway implements OnGatewayInit<Namespace>, OnModuleDestroy 
         _res: unknown,
         next: (error?: Error) => void,
       ) => {
+        req.headers['x-request-id'] = requestId(req.headers['x-request-id']);
         try {
           if (!req._query['sid']) {
             this.takeAttempt(req);
@@ -67,6 +69,7 @@ export class OrdersGateway implements OnGatewayInit<Namespace>, OnModuleDestroy 
           }
           next();
         } catch {
+          eventLog('api', 'warn', 'socket_upgrade_rejected');
           next(new Error('Connection attempt limit exceeded'));
         }
       },
@@ -75,6 +78,9 @@ export class OrdersGateway implements OnGatewayInit<Namespace>, OnModuleDestroy 
       void this.admit(socket)
         .then(() => next())
         .catch((error: unknown) => {
+          eventLog('api', 'warn', 'socket_rejected', {
+            requestId: requestId(socket.request.headers['x-request-id']),
+          });
           next(
             error instanceof SocketAuthenticationError
               ? error
@@ -161,6 +167,10 @@ export class OrdersGateway implements OnGatewayInit<Namespace>, OnModuleDestroy 
   }
 
   private remove(connection: Connection): void {
+    if (this.connections.has(connection.socket.id))
+      eventLog('api', 'info', 'socket_ended', {
+        requestId: requestId(connection.socket.request.headers['x-request-id']),
+      });
     clearTimeout(connection.expiry);
     if (connection.cleanup) {
       connection.socket.off('disconnect', connection.cleanup);

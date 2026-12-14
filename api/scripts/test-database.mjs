@@ -10,7 +10,11 @@ import { assertLocalTestDatabase } from '../test/support/database-safety.mjs';
 const mode = process.argv[2];
 if (mode !== 'setup' && mode !== 'verify') throw new Error('Expected setup or verify');
 const testUrl = assertLocalTestDatabase(process.env['TEST_DATABASE_URL']);
-const env = { ...process.env, DATABASE_URL: testUrl.href };
+const env = {
+  ...process.env,
+  DATABASE_URL: testUrl.href,
+  ALLOW_DESTRUCTIVE_SEED: 'replace-development-snapshot',
+};
 
 function run(args) {
   execFileSync(process.execPath, args, { env, stdio: 'inherit', windowsHide: true });
@@ -29,7 +33,7 @@ if (mode === 'setup') {
   } finally {
     await client.end();
   }
-  run(['node_modules/prisma/build/index.js', 'migrate', 'deploy']);
+  run(['node_modules/prisma/build/index.js', 'migrate', 'deploy', '--config', 'prisma.config.ts']);
   run(['--import', 'tsx', 'api/prisma/seed.ts']);
 }
 run(['--import', 'tsx', 'api/prisma/verify.ts']);

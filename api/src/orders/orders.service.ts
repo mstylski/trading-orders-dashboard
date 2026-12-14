@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { eventLog } from '../../contracts/observability.server';
 import { createHash } from 'node:crypto';
 import { isUUID } from 'class-validator';
 import { Prisma } from '../../prisma/generated/client';
@@ -23,7 +24,7 @@ export class OrdersService {
     try {
       this.changes.publish(userId);
     } catch {
-      /* A committed write stays successful. */
+      eventLog('api', 'warn', 'orders_publication_failed');
     }
   }
 

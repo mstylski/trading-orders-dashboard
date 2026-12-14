@@ -21,8 +21,8 @@ createdb -h 127.0.0.1 -p 5432 -U trading -W trading_orders_prisma_dev
 For the existing portable Windows installation, run `npm run db:start` and use `tmp/postgresql/pgsql/bin/createdb.exe` in the command above. With Docker, set `POSTGRES_PASSWORD` and run the following commands. [Standalone PostgreSQL setup](../../db/README.md)
 
 ```bash
-docker compose up -d --wait
-docker compose exec postgres createdb -U trading trading_orders_prisma_dev
+docker compose -f compose.database.yaml up -d --wait
+docker compose -f compose.database.yaml exec postgres createdb -U trading trading_orders_prisma_dev
 ```
 
 ## Generate, migrate and seed
@@ -33,11 +33,26 @@ docker compose exec postgres createdb -U trading trading_orders_prisma_dev
 | `npm run db:migrate`     | Apply committed migrations to the database in `DATABASE_URL`                                                    |
 | `npm run db:migrate:dev` | Create or apply migrations while developing the schema                                                          |
 | `npm run db:users`       | Set both demo passwords from configuration and revoke those users' sessions while preserving orders and history |
-| `npm run db:seed`        | Replace trading data with the reference fixtures and configure demo accounts                                    |
+| `npm run db:seed`        | Replace data in an explicitly confirmed, local development/test database with fixtures and demo accounts        |
 | `npm run db:verify`      | Compare the current database with the exact seeded snapshot                                                     |
 | `npm run db:typecheck`   | Type-check the database tools against the generated client                                                      |
 
 Set `DATABASE_URL` before generating the client. Generation works with PostgreSQL stopped. For a new fixture database, run `db:generate`, `db:migrate`, `db:seed` and `db:verify` in that order. `start:api` also generates the client as part of its build.
+
+Before each manual seed, explicitly confirm replacement with `ALLOW_DESTRUCTIVE_SEED=replace-development-snapshot`. The seed accepts only the literal databases `trading_orders_prisma_dev` and `trading_orders_test` on `localhost`, `127.0.0.1` or `[::1]`. It refuses `NODE_ENV=production` in addition to checking the actual destination. Only `sslmode` and `application_name` URL parameters are allowed; connection, schema and driver overrides are rejected. The checks run before password hashing, client construction or any database connection, and errors do not include credentials. Do not persist the confirmation in a shared environment file or use the seed to initialize the container stack.
+
+```bash
+ALLOW_DESTRUCTIVE_SEED=replace-development-snapshot npm run db:seed
+```
+
+For PowerShell, set the confirmation for the command and clear it afterwards:
+
+```powershell
+$env:ALLOW_DESTRUCTIVE_SEED = 'replace-development-snapshot'
+try { npm.cmd run db:seed } finally { Remove-Item Env:ALLOW_DESTRUCTIVE_SEED }
+```
+
+`db:test:setup` supplies this confirmation only to its child process after validating the dedicated local test URL. The local container stack uses the non-destructive `db:initialize` operation; its migrator image excludes the development seed.
 
 Set `DEMO_A_PASSWORD` and `DEMO_B_PASSWORD` before provisioning users or seeding. Each password must be 1–256 characters and is stored as an Argon2id hash. Both commands revoke existing sessions for the demo users.
 

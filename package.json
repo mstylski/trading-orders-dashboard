@@ -9,9 +9,9 @@
     "test": "ng test",
     "pretest:e2e": "npm run db:test:verify && npm run build:api && npm run build",
     "test:e2e": "playwright test",
-    "format": "prettier --write src api db/tests e2e prisma.config.ts playwright.config.ts",
-    "format:check": "prettier --check src api db/tests e2e prisma.config.ts playwright.config.ts",
-    "lint": "ng lint && npm run lint:api && npm run lint:db && npm run lint:e2e",
+    "format": "prettier --write src api db/tests e2e prisma.config.ts playwright.config.ts docker/*.ts ops compose*.yaml .github package.json",
+    "format:check": "prettier --check src api db/tests e2e prisma.config.ts playwright.config.ts docker/*.ts ops compose*.yaml .github package.json",
+    "lint": "ng lint && npm run lint:api && npm run lint:db && npm run lint:e2e && npm run lint:ops",
     "lint:api": "eslint api prisma.config.ts",
     "lint:db": "eslint db/tests",
     "lint:e2e": "eslint e2e playwright.config.ts && tsc -p e2e/tsconfig.json",
@@ -25,12 +25,22 @@
     "db:generate": "prisma generate",
     "db:test:setup": "node api/scripts/test-database.mjs setup",
     "db:test:verify": "node api/scripts/test-database.mjs verify",
-    "db:migrate": "prisma migrate deploy",
+    "db:migrate": "prisma migrate deploy --config prisma.config.ts",
     "db:migrate:dev": "prisma migrate dev",
     "db:users": "tsx api/prisma/provision-users.ts",
     "db:seed": "prisma db seed",
     "db:verify": "tsx api/prisma/verify.ts",
-    "db:typecheck": "tsc -p api/prisma/tsconfig.json"
+    "db:typecheck": "tsc -p api/prisma/tsconfig.json",
+    "typecheck": "tsc -p api/tsconfig.json --noEmit && tsc -p tsconfig.app.json --noEmit && tsc -p e2e/tsconfig.json && npm run db:typecheck",
+    "db:initialize": "tsx api/prisma/initialize.ts",
+    "stack:start": "docker compose --env-file .env.docker -p trading-orders-demo -f compose.yaml -f compose.local.yaml up --build -d --wait --wait-timeout 180",
+    "stack:stop": "docker compose --env-file .env.docker -p trading-orders-demo -f compose.yaml -f compose.local.yaml down",
+    "stack:logs": "docker compose --env-file .env.docker -p trading-orders-demo -f compose.yaml -f compose.local.yaml logs --tail 100",
+    "ci:static": "npm run lint && npm run typecheck && npm run format:check",
+    "ci:local": "node ops/ci.mjs",
+    "test:e2e:container": "playwright test",
+    "lint:ops": "eslint ops docker/prisma.production.config.ts",
+    "test:ops": "node --test ops/*.test.mjs api/test/seed-safety.test.mjs"
   },
   "private": true,
   "packageManager": "npm@11.17.0",
@@ -86,5 +96,20 @@
     "typescript": "~6.0.2",
     "typescript-eslint": "8.71.0",
     "vitest": "^5.0.0"
+  },
+  "overrides": {
+    "@angular/build": {
+      "vite": "8.3.3"
+    },
+    "@modelcontextprotocol/server": "2.3.0",
+    "cross-spawn": "7.1.2",
+    "effect": "3.22.6",
+    "multer": "2.5.0",
+    "undici": "8.12.2",
+    "ws": "8.23.2",
+    "zod": "4.6.7"
+  },
+  "engines": {
+    "node": "24.21.x"
   }
 }

@@ -8,6 +8,13 @@ datasource db {
   provider = "postgresql"
 }
 
+model AppInitialization {
+  name        String   @id @db.Text
+  completedAt DateTime @default(now()) @map("completed_at") @db.Timestamptz
+
+  @@map("app_initializations")
+}
+
 // CHECK constraints and unconstrained NUMERIC are preserved in migration.sql.
 model ContractType {
   contractType Int          @id @map("contract_type") @db.SmallInt

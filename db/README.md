@@ -17,17 +17,17 @@ Install Docker with Compose v2 and start its Linux container engine. Install the
 Copy `.env.example` to `.env` if needed. Set a nonempty `POSTGRES_PASSWORD` in the ignored `.env` or in the shell environment. Compose requires it before starting the service.
 
 ```bash
-docker compose up -d --wait
-docker compose ps
+docker compose -f compose.database.yaml up -d --wait
+docker compose -f compose.database.yaml ps
 npm run test:db -- --docker
-docker compose exec postgres psql -X -U trading -d trading_orders
+docker compose -f compose.database.yaml exec postgres psql -X -U trading -d trading_orders
 ```
 
 Connect to `127.0.0.1:5432` as `trading` using the password supplied above and database `trading_orders`. Compose binds the host port to loopback. If port 5432 is occupied, set `POSTGRES_PORT` before starting Compose. For example, set `$env:POSTGRES_PORT = '5433'` in PowerShell and use port 5433 in any host-side connection settings, including the Prisma URLs if they target this server. The image uses `POSTGRES_PASSWORD` when initializing an empty volume. To change an existing role password, use PostgreSQL's `\password` command from `psql` and update the corresponding connection settings.
 
 The healthcheck uses `pg_isready -h 127.0.0.1` to check TCP readiness. The temporary initialization server only accepts Unix socket connections, so it cannot satisfy this healthcheck before the schema and seed scripts finish.
 
-The named volume `postgres_data` preserves data across `docker compose stop` and `docker compose down`. Start again with `docker compose up -d --wait`. The image runs `db/init/01-schema.sql` followed by `db/init/02-seed.sql` once per empty volume. To test changes to those scripts, use a fresh volume as described below. [Official PostgreSQL image documentation](https://hub.docker.com/_/postgres)
+The named volume `postgres_data` preserves data across `docker compose -f compose.database.yaml stop` and `docker compose -f compose.database.yaml down`. Start again with `docker compose -f compose.database.yaml up -d --wait`. The image runs `db/init/01-schema.sql` followed by `db/init/02-seed.sql` once per empty volume. To test changes to those scripts, use a fresh volume as described below. [Official PostgreSQL image documentation](https://hub.docker.com/_/postgres)
 
 ## Prisma migrations
 
@@ -46,13 +46,13 @@ Use a separate Compose project and an unused port to test a fresh volume without
 ```powershell
 $env:COMPOSE_PROJECT_NAME = 'trading-orders-init-check-1'
 $env:POSTGRES_PORT = '55432'
-docker compose up -d --wait
+docker compose -f compose.database.yaml up -d --wait
 npm run test:db -- --docker
-docker compose logs postgres
-docker compose down
+docker compose -f compose.database.yaml logs postgres
+docker compose -f compose.database.yaml down
 ```
 
-Compose and the database tests use `COMPOSE_PROJECT_NAME`, so the tests target this isolated service. Check that initialization finishes before the final TCP server is ready and the service becomes healthy. Repeat with a new project name such as `trading-orders-init-check-2` and a free port to exercise another empty volume. `docker compose down` preserves each project's volume. The initialization scripts run once per empty volume.
+Compose and the database tests use `COMPOSE_PROJECT_NAME`, so the tests target this isolated service. Check that initialization finishes before the final TCP server is ready and the service becomes healthy. Repeat with a new project name such as `trading-orders-init-check-2` and a free port to exercise another empty volume. `docker compose -f compose.database.yaml down` preserves each project's volume. The initialization scripts run once per empty volume.
 
 ## Model
 
@@ -102,8 +102,8 @@ In the Compose `psql` session:
 Or execute the scripts directly from the repository root:
 
 ```bash
-docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U trading -d trading_orders -f /workspace/db/queries.sql
-docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U trading -d trading_orders -f /workspace/db/verify.sql
+docker compose -f compose.database.yaml exec -T postgres psql -X -v ON_ERROR_STOP=1 -U trading -d trading_orders -f /workspace/db/queries.sql
+docker compose -f compose.database.yaml exec -T postgres psql -X -v ON_ERROR_STOP=1 -U trading -d trading_orders -f /workspace/db/verify.sql
 ```
 
 `queries.sql` contains two SELECTs:
