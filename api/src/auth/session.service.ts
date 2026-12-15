@@ -1,5 +1,4 @@
 import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
-import { parse } from 'cookie';
 import { csrfSync } from 'csrf-sync';
 import type { Request, Response } from 'express';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -58,7 +57,8 @@ export class SessionService {
   }
 
   private async readCookie(cookie: string | undefined) {
-    const token = parse(cookie ?? '')[SESSION_COOKIE_NAME];
+    const { parseCookie } = await import('cookie');
+    const token = parseCookie(cookie ?? '')[SESSION_COOKIE_NAME];
     if (!token || !/^[\w-]{43}$/.test(token)) return;
     return this.prisma.client.session.findUnique({
       where: { digest: this.digest(token), expiresAt: { gt: new Date() } },

@@ -63,7 +63,7 @@
     "argon2": "^0.45.2",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
-    "cookie": "^1.1.1",
+    "cookie": "^2.0.2",
     "csrf-sync": "^4.2.1",
     "dotenv": "18.0.10",
     "express": "^5.1.0",
