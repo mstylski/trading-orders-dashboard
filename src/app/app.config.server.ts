@@ -6,7 +6,7 @@ import {
   mergeApplicationConfig,
   REQUEST,
 } from '@angular/core';
-import { parse } from 'cookie';
+import { parseCookie } from 'cookie';
 import { SESSION_COOKIE_NAME } from '../../api/contracts/session-cookie';
 import { apiOrigin } from '../api-origin.server';
 import { requestId } from '../../api/contracts/observability.server';
@@ -30,7 +30,7 @@ class ServerApiBackend extends FetchBackend {
     const privateRead =
       req.method === 'GET' && (path === '/auth/me' || path === '/orders?status=open');
     const cookie = privateRead
-      ? parse(this.documentRequest?.headers.get('cookie') ?? '')[SESSION_COOKIE_NAME]
+      ? parseCookie(this.documentRequest?.headers.get('cookie') ?? '')[SESSION_COOKIE_NAME]
       : undefined;
     let headers = req.headers.delete('Cookie');
     headers = headers.set(
