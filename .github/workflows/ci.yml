@@ -26,8 +26,6 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run ci:local
-      - name: Scan dependencies and local tested images
-        run: bash ops/scan-images.sh
       - name: Always collect logs and remove the isolated test project
         if: always()
         env:

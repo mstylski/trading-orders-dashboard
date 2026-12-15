@@ -123,7 +123,9 @@ npm run ci:local
 
 On Windows use `npm.cmd`/`npx.cmd` and install Chromium without `--with-deps`. CI creates random ephemeral credentials, ignores the developer `.env` and uses only the disposable `trading-orders-ci` Compose project. Cleanup deletes only that project's volumes. Reports contain HTML/screenshots and JSON/container diagnostics, retained for 7 days; dumps, secrets and traces are excluded.
 
-A separate scan step runs `bash ops/scan-images.sh` on the locally built images and lockfile. HIGH/CRITICAL findings and scanner/database-download errors fail CI; findings are not globally ignored. `.github/workflows/security.yml` also rebuilds and scans weekly or manually. Existing image digests, action commit pins, restricted permissions, timeouts and concurrency controls remain in place. See [image maintenance and recorded scan findings](docker/README.md).
+Security scanning runs independently of push/PR verification in `.github/workflows/security.yml`, every Monday at 05:37 UTC or manually through `workflow_dispatch`. It rebuilds all three application images and runs `bash ops/scan-images.sh` to scan them and the lockfile with Trivy using a fresh vulnerability database. HIGH/CRITICAL findings and scanner/database-download errors fail the security workflow; findings are not globally ignored. The scan also checks that developer seed files are absent from the migration image. Existing image digests, action commit pins, restricted permissions, timeouts and concurrency controls remain in place. See [image maintenance and recorded scan findings](docker/README.md).
+
+Dependency updates for npm, GitHub Actions, Dockerfiles and Compose are reviewed and applied manually when the project needs them. There is no Dependabot version-update configuration or weekly update PR schedule. Dependabot security alerts remain enabled in repository settings, independently of version-update automation.
 
 ## Local backup and restore
 

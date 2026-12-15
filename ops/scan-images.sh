@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Dependabot tracks the scanner Dockerfile alongside application base images.
+# Review scanner and application base image pins manually when updates are needed.
 # Never print secrets/config or scan a live production filesystem.
 scanner='trading-orders-scanner:ci'
 # Docker Desktop expects Windows bind sources, while container paths must stay

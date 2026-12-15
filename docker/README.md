@@ -8,24 +8,25 @@ is used on every build. Docker Hub publishes the digests for the pinned tags.
 | `node:24.21.0-alpine3.24`    | `sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1` | [Docker Hub](https://hub.docker.com/v2/namespaces/library/repositories/node/tags/24.21.0-alpine3.24) |
 | `postgres:18.6-bookworm`     | `sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5` | [Docker Hub](https://hub.docker.com/v2/repositories/library/postgres/tags/18.6-bookworm)     |
 | `caddy:2.10.2-alpine`        | `sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d` | [Docker Hub](https://hub.docker.com/v2/repositories/library/caddy/tags/2.10.2-alpine)        |
-| `aquasec/trivy:0.69.3`       | `sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c` | [Docker Hub](https://hub.docker.com/v2/repositories/aquasec/trivy/tags/0.69.3)               |
+| `aquasec/trivy:0.77.0`       | `sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36` | [Docker Hub](https://hub.docker.com/v2/repositories/aquasec/trivy/tags/0.77.0)               |
 
-Actions are pinned to full commits obtained from their publishers' release
-pages: [checkout v4.3.1](https://github.com/actions/checkout/releases/tag/v4.3.1),
-[setup-node v4.4.0](https://github.com/actions/setup-node/releases/tag/v4.4.0),
-[upload-artifact v4.6.2](https://github.com/actions/upload-artifact/releases/tag/v4.6.2).
-Review Dependabot's weekly updates for npm, Actions, Dockerfiles and Compose;
-pins require ongoing updates when vulnerabilities are fixed upstream.
+Actions are pinned to full commits in the [workflow files](../.github/workflows).
+Review and update npm dependencies, Actions, Dockerfile image pins (including
+the scanner) and Compose images manually when needed. There are no scheduled
+Dependabot version-update PRs; Dependabot security alerts remain enabled in
+repository settings. Review pinned versions when vulnerabilities are fixed upstream.
 
-CI scans the lockfile and all three tested application images as a required verification step. `ops/scan-images.sh` rejects HIGH/CRITICAL vulnerabilities and
+Push/PR CI runs the full functional verification through `npm run ci:local`.
+The independent security workflow rebuilds all three application images and
+scans them and the lockfile every Monday at 05:37 UTC or on `workflow_dispatch`.
+`ops/scan-images.sh` rejects HIGH/CRITICAL vulnerabilities and
 scanner/database-download errors; it uses a fresh vulnerability database and
 does not upload application files or local secret configuration as artifacts.
 Dependency matching runs locally with `--offline-scan`; vulnerability database
 updates remain enabled. `--disable-telemetry` and `--skip-version-check` disable
-usage telemetry and update notices. These flags are supported by the pinned
-[Trivy 0.69.3 CLI](https://github.com/aquasecurity/trivy/blob/v0.69.3/pkg/flag/scan_flags.go).
-The scheduled security workflow rebuilds and scans weekly to detect newly
-disclosed vulnerabilities. Run it manually after major security advisories.
+usage telemetry and update notices. The scanner version and digest are pinned
+in [scanner.Dockerfile](scanner.Dockerfile). Run the security workflow manually
+after dependency changes or major security advisories.
 Neither a passing static check nor these configuration files prove that a scan
 has run: retain the successful Actions URL as acceptance evidence.
 
@@ -45,7 +46,7 @@ Allow roughly 20 GB of free disk space for clean local CI and its build cache.
 
 The HIGH/CRITICAL gate does not ignore unfixed findings. A passing lockfile audit
 does not imply a passing OS image scan: vendor-deferred or source-package
-findings remain visible and can fail CI pending a reviewed remedy.
+findings remain visible and can fail the security workflow pending a reviewed remedy.
 
 ## Previous Debian Bookworm scan
 
@@ -90,7 +91,7 @@ the shared lockfile also covers native Windows development and test tooling.
 The repeated full-lock audit reports zero HIGH/CRITICAL and 11 MODERATE
 findings. This is separate from the required image scan and application tests.
 
-Review overrides with each Dependabot parent update. Remove an override when
+Review overrides with each manual parent dependency update. Remove an override when
 the parent resolves a patched dependency on its own, regenerate the lockfile,
 and run the full audit, CI and image scans before merging. Keep the Prisma
 `effect` override until `@prisma/config` replaces its exact vulnerable pin;
